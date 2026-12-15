@@ -1,0 +1,50 @@
+{
+  "recipientEmail": "rajeshkagitala@gmail.com",
+  "autoScheduleEnabled": true,
+  "googleTaskListId": null,
+  "googleTaskListTitle": "PulseOptimus Prime — 15% Go-Live Tracker",
+  "lastEvaluatedIstDate": "2026-12-15",
+  "lastEmailedIstDate": null,
+  "lastTasksSyncedIstDate": null,
+  "pendingEodEmailIstDate": null,
+  "overrides": {},
+  "latestGeminiBriefing": {
+    "generatedAtIso": "2026-12-15T12:04:27.066Z",
+    "istDate": "2026-12-15",
+    "model": "gemini-3.5-flash-lite",
+    "overallCompletionPct": 86,
+    "emailSubject": "AstraQ Go-Live Readiness Briefing - 2026-12-15 (86% Complete)",
+    "executiveSummary": "Today's market-close readiness audit for 2026-12-15 stands at 86% overall completion, leaving 14% remaining across five crucial production milestones. Upstox token status is active and WebSocket connectivity is stable in REST mode, but final cloud persistence, webhook validation, and live broker certification remain pending.",
+    "actionPlanForTomorrow": [
+      "Scale NSE F&O subscription coverage from 1 to 3 active contracts (Futures + ATM CE/PE).",
+      "Initiate live microstructure sample generation for Specialist B during market hours.",
+      "Verify Cloud Run Firestore vault connection and test the 08:30 IST Upstox webhook end-to-end."
+    ],
+    "riskBlockerAlert": "Firestore vault is currently running on LOCAL_DISK_CACHE and broker dispatch remains locked in shadow paper mode.",
+    "emailBodyText": "Hi Rajesh,\n\nHere is your End-of-Day Go-Live Readiness Briefing for 2026-12-15 (17:33 IST). Overall readiness is at 86% with 14% remaining to reach 100% production deployment.\n\nLive Telemetry Snapshot:\n- WS Mode: LIVE_UPSTOX_REST (Connected: true)\n- Upstox Token: ACTIVE\n- Execution Mode: PAPER (Broker Dispatch: Disabled)\n- Net PnL: INR 0\n\nMilestone Status Breakdown:\n- Live NSE F&O Subscriptions: 33% complete (1 / 3 live NSE_FO contracts streaming).\n- Specialist B Training: 0% complete (0 / 30 live samples, Blend 0.0%).\n- Cloud Run Vault & Webhook E2E: 0% complete (Firestore LOCAL_DISK_CACHE, Webhook Pending).\n- Shadow Market Sessions: 0% complete (0 / 5 qualified sessions, 0 settled audits).\n- 1-Lot Broker Certification: 0% complete (Broker dispatch locked in shadow paper).\n\nAction Plan for Tomorrow:\n1. Scale NSE F&O subscription coverage from 1 to 3 active contracts (Futures + ATM CE/PE).\n2. Initiate live microstructure sample generation for Specialist B during market hours.\n3. Verify Cloud Run Firestore vault connection and test the 08:30 IST Upstox webhook end-to-end.\n\nNote: Once 100% readiness is achieved, automated systems will trigger live deployment dispatch.\n\nRegards,\nPulseOptimus Prime (AstraQ Engine)",
+    "taskNotesById": {
+      "live_fo_contracts": "Currently 1 of 3 contracts streaming; expand to Futures and ATM CE/PE tomorrow.",
+      "specialist_b_samples": "0 samples recorded today; initiate live microstructure collection during tomorrow session.",
+      "cloud_run_webhook": "Running on local disk cache with webhook pending; transition to Firestore vault required.",
+      "shadow_sessions": "0 of 5 qualified shadow sessions completed; begin paper market-hours recording tomorrow.",
+      "one_lot_broker_cert": "Broker dispatch is locked in shadow paper mode awaiting final safety validation."
+    }
+  },
+  "dailyLogs": [
+    {
+      "istDate": "2026-12-15",
+      "evaluatedAtIso": "2026-12-15T12:04:27.067Z",
+      "overallCompletionPct": 86,
+      "completedCount": 0,
+      "totalCount": 5,
+      "specialistBSamples": 0,
+      "qualifiedRecorderDays": 0,
+      "liveAuditsCount": 0,
+      "emailSent": false,
+      "emailSentAtIso": null,
+      "gmailMessageId": null,
+      "tasksSynced": false,
+      "summary": "Today's market-close readiness audit for 2026-12-15 stands at 86% overall completion, leaving 14% remaining across five crucial production milestones. Upstox token status is active and WebSocket connectivity is stable in REST mode, but final cloud persistence, webhook validation, and live broker certification remain pending."
+    }
+  ]
+}

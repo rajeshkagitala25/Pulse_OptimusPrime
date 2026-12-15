@@ -1,0 +1,250 @@
+import type { MultiAssetSpec } from './v2Types.ts';
+
+/**
+ * Top 10 NSE Stock Options Daily Focus Universe (Spec §4.1).
+ * Mandatory rules enforced via MultiAssetSpec:
+ * - Monthly expiry ONLY (`expiryCycle: 'MONTHLY'`)
+ * - Tight stock spread cap (`maxSpreadPct: 1.2`)
+ * - Liquidity Guard: trade ATM or ±1 strike only (`maxStrikeDistanceSteps: 1`)
+ * - WS subscription budget: ATM ± 2 strikes (`atmSubscriptionRadiusSteps: 2`)
+ */
+export const TOP_10_NSE_STOCK_SPECS: readonly MultiAssetSpec[] = [
+  {
+    id: 'RELIANCE',
+    symbol: 'RELIANCE',
+    name: 'Reliance Industries',
+    assetClass: 'NSE_STOCK',
+    underlyingSegment: 'NSE_EQ',
+    optionSegment: 'NSE_FO',
+    expiryCycle: 'MONTHLY',
+    sessionClock: 'NSE_BSE',
+    sectorCluster: 'ENERGY_CONGLOMERATE',
+    defaultLotSize: 500,
+    strikeStep: 20,
+    maxSpreadPct: 1.2,
+    maxStrikeDistanceSteps: 1,
+    atmSubscriptionRadiusSteps: 2,
+    fallbackSpot: 1320,
+    isFuturesUnderlying: false,
+    underlyingInstrumentKey: 'NSE_EQ|RELIANCE',
+    expiryWeekday: 2,
+    masterWeight: 0.14,
+  },
+  {
+    id: 'HDFCBANK',
+    symbol: 'HDFCBANK',
+    name: 'HDFC Bank',
+    assetClass: 'NSE_STOCK',
+    underlyingSegment: 'NSE_EQ',
+    optionSegment: 'NSE_FO',
+    expiryCycle: 'MONTHLY',
+    sessionClock: 'NSE_BSE',
+    sectorCluster: 'BANKING',
+    defaultLotSize: 550,
+    strikeStep: 20,
+    maxSpreadPct: 1.2,
+    maxStrikeDistanceSteps: 1,
+    atmSubscriptionRadiusSteps: 2,
+    fallbackSpot: 1740,
+    isFuturesUnderlying: false,
+    underlyingInstrumentKey: 'NSE_EQ|HDFCBANK',
+    expiryWeekday: 2,
+    masterWeight: 0.15,
+  },
+  {
+    id: 'ICICIBANK',
+    symbol: 'ICICIBANK',
+    name: 'ICICI Bank',
+    assetClass: 'NSE_STOCK',
+    underlyingSegment: 'NSE_EQ',
+    optionSegment: 'NSE_FO',
+    expiryCycle: 'MONTHLY',
+    sessionClock: 'NSE_BSE',
+    sectorCluster: 'BANKING',
+    defaultLotSize: 700,
+    strikeStep: 20,
+    maxSpreadPct: 1.2,
+    maxStrikeDistanceSteps: 1,
+    atmSubscriptionRadiusSteps: 2,
+    fallbackSpot: 1310,
+    isFuturesUnderlying: false,
+    underlyingInstrumentKey: 'NSE_EQ|ICICIBANK',
+    expiryWeekday: 2,
+    masterWeight: 0.12,
+  },
+  {
+    id: 'INFY',
+    symbol: 'INFY',
+    name: 'Infosys',
+    assetClass: 'NSE_STOCK',
+    underlyingSegment: 'NSE_EQ',
+    optionSegment: 'NSE_FO',
+    expiryCycle: 'MONTHLY',
+    sessionClock: 'NSE_BSE',
+    sectorCluster: 'IT_SERVICES',
+    defaultLotSize: 400,
+    strikeStep: 20,
+    maxSpreadPct: 1.2,
+    maxStrikeDistanceSteps: 1,
+    atmSubscriptionRadiusSteps: 2,
+    fallbackSpot: 1880,
+    isFuturesUnderlying: false,
+    underlyingInstrumentKey: 'NSE_EQ|INFY',
+    expiryWeekday: 2,
+    masterWeight: 0.1,
+  },
+  {
+    id: 'TCS',
+    symbol: 'TCS',
+    name: 'Tata Consultancy Services',
+    assetClass: 'NSE_STOCK',
+    underlyingSegment: 'NSE_EQ',
+    optionSegment: 'NSE_FO',
+    expiryCycle: 'MONTHLY',
+    sessionClock: 'NSE_BSE',
+    sectorCluster: 'IT_SERVICES',
+    defaultLotSize: 175,
+    strikeStep: 50,
+    maxSpreadPct: 1.2,
+    maxStrikeDistanceSteps: 1,
+    atmSubscriptionRadiusSteps: 2,
+    fallbackSpot: 4150,
+    isFuturesUnderlying: false,
+    underlyingInstrumentKey: 'NSE_EQ|TCS',
+    expiryWeekday: 2,
+    masterWeight: 0.09,
+  },
+  {
+    id: 'BHARTIARTL',
+    symbol: 'BHARTIARTL',
+    name: 'Bharti Airtel',
+    assetClass: 'NSE_STOCK',
+    underlyingSegment: 'NSE_EQ',
+    optionSegment: 'NSE_FO',
+    expiryCycle: 'MONTHLY',
+    sessionClock: 'NSE_BSE',
+    sectorCluster: 'TELECOM',
+    defaultLotSize: 475,
+    strikeStep: 20,
+    maxSpreadPct: 1.2,
+    maxStrikeDistanceSteps: 1,
+    atmSubscriptionRadiusSteps: 2,
+    fallbackSpot: 1640,
+    isFuturesUnderlying: false,
+    underlyingInstrumentKey: 'NSE_EQ|BHARTIARTL',
+    expiryWeekday: 2,
+    masterWeight: 0.08,
+  },
+  {
+    id: 'SBIN',
+    symbol: 'SBIN',
+    name: 'State Bank of India',
+    assetClass: 'NSE_STOCK',
+    underlyingSegment: 'NSE_EQ',
+    optionSegment: 'NSE_FO',
+    expiryCycle: 'MONTHLY',
+    sessionClock: 'NSE_BSE',
+    sectorCluster: 'BANKING',
+    defaultLotSize: 750,
+    strikeStep: 10,
+    maxSpreadPct: 1.2,
+    maxStrikeDistanceSteps: 1,
+    atmSubscriptionRadiusSteps: 2,
+    fallbackSpot: 840,
+    isFuturesUnderlying: false,
+    underlyingInstrumentKey: 'NSE_EQ|SBIN',
+    expiryWeekday: 2,
+    masterWeight: 0.08,
+  },
+  {
+    id: 'LT',
+    symbol: 'LT',
+    name: 'Larsen & Toubro',
+    assetClass: 'NSE_STOCK',
+    underlyingSegment: 'NSE_EQ',
+    optionSegment: 'NSE_FO',
+    expiryCycle: 'MONTHLY',
+    sessionClock: 'NSE_BSE',
+    sectorCluster: 'INFRA_CAPEX',
+    defaultLotSize: 150,
+    strikeStep: 50,
+    maxSpreadPct: 1.2,
+    maxStrikeDistanceSteps: 1,
+    atmSubscriptionRadiusSteps: 2,
+    fallbackSpot: 3650,
+    isFuturesUnderlying: false,
+    underlyingInstrumentKey: 'NSE_EQ|LT',
+    expiryWeekday: 2,
+    masterWeight: 0.08,
+  },
+  {
+    id: 'ITC',
+    symbol: 'ITC',
+    name: 'ITC Limited',
+    assetClass: 'NSE_STOCK',
+    underlyingSegment: 'NSE_EQ',
+    optionSegment: 'NSE_FO',
+    expiryCycle: 'MONTHLY',
+    sessionClock: 'NSE_BSE',
+    sectorCluster: 'FMCG',
+    defaultLotSize: 1600,
+    strikeStep: 5,
+    maxSpreadPct: 1.2,
+    maxStrikeDistanceSteps: 1,
+    atmSubscriptionRadiusSteps: 2,
+    fallbackSpot: 485,
+    isFuturesUnderlying: false,
+    underlyingInstrumentKey: 'NSE_EQ|ITC',
+    expiryWeekday: 2,
+    masterWeight: 0.08,
+  },
+  {
+    id: 'AXISBANK',
+    symbol: 'AXISBANK',
+    name: 'Axis Bank',
+    assetClass: 'NSE_STOCK',
+    underlyingSegment: 'NSE_EQ',
+    optionSegment: 'NSE_FO',
+    expiryCycle: 'MONTHLY',
+    sessionClock: 'NSE_BSE',
+    sectorCluster: 'BANKING',
+    defaultLotSize: 625,
+    strikeStep: 20,
+    maxSpreadPct: 1.2,
+    maxStrikeDistanceSteps: 1,
+    atmSubscriptionRadiusSteps: 2,
+    fallbackSpot: 1180,
+    isFuturesUnderlying: false,
+    underlyingInstrumentKey: 'NSE_EQ|AXISBANK',
+    expiryWeekday: 2,
+    masterWeight: 0.08,
+  },
+];
+
+export interface DynamicRvolCandidate {
+  readonly spec?: MultiAssetSpec;
+  readonly symbol?: string;
+  readonly rvol: number;
+  readonly relativeStrengthPct?: number;
+}
+
+/**
+ * Dynamic daily Top-N High-RVOL Nifty 50 stock selector (Spec §4.1).
+ * Filters to stocks with RVOL >= minRvol (default 1.5x) and ranks descending by RVOL, then |RS|.
+ */
+export function selectDynamicTopRvolStocks<T extends DynamicRvolCandidate>(
+  candidates: readonly T[],
+  limitOrOptions?: number | { limit?: number; minRvol?: number }
+): T[] {
+  const limit =
+    typeof limitOrOptions === 'number' ? limitOrOptions : (limitOrOptions?.limit ?? 10);
+  const minRvol =
+    typeof limitOrOptions === 'object' ? (limitOrOptions?.minRvol ?? 1.5) : 1.5;
+  return candidates
+    .filter((c) => (!c.spec || c.spec.assetClass === 'NSE_STOCK') && c.rvol >= minRvol)
+    .sort((a, b) => {
+      if (b.rvol !== a.rvol) return b.rvol - a.rvol;
+      return Math.abs(b.relativeStrengthPct ?? 0) - Math.abs(a.relativeStrengthPct ?? 0);
+    })
+    .slice(0, limit);
+}

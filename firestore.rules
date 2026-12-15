@@ -1,0 +1,255 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1 / Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Global Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && request.auth.uid == userId
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateIst(d) {
+      return d is string && d.size() == 10 && d.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- Pillar 2: Entity Validation Blueprints ---
+    function isValidMlModelVaultV2(data, userId, modelId) {
+      return data.keys().hasAll([
+          'userId', 'modelId', 'version', 'schemaVersion', 'serializedBytes',
+          'oosProfitFactor', 'oosRocAuc', 'oosBrierScore', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'modelId', 'version', 'schemaVersion', 'serializedBytes',
+          'oosProfitFactor', 'oosRocAuc', 'oosBrierScore',
+          'specialistASummary', 'specialistBSummary', 'plattParams', 'guardrail',
+          'createdAt', 'updatedAt'
+        ])
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.modelId)
+        && data.modelId == modelId
+        && data.version is number && data.version >= 1 && data.version <= 10000
+        && data.schemaVersion == 2
+        && data.serializedBytes is number && data.serializedBytes >= 0 && data.serializedBytes <= 61440
+        && data.oosProfitFactor is number && data.oosProfitFactor >= 0 && data.oosProfitFactor <= 100
+        && data.oosRocAuc is number && data.oosRocAuc >= 0 && data.oosRocAuc <= 1
+        && data.oosBrierScore is number && data.oosBrierScore >= 0 && data.oosBrierScore <= 1
+        && (!('specialistASummary' in data) || data.specialistASummary is map)
+        && (!('specialistBSummary' in data) || data.specialistBSummary is map)
+        && (!('plattParams' in data) || data.plattParams is map)
+        && (!('guardrail' in data) || data.guardrail is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExecutionAuditRecord(data, userId, auditId) {
+      return data.keys().hasAll([
+          'userId', 'auditId', 'clientOrderId', 'brokerOrderId', 'mode',
+          'dateIst', 'symbol', 'direction', 'strike', 'lots',
+          'signalPrice', 'fillPrice', 'totalChargesInr', 'grossPnlInr', 'netPnlInr',
+          'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'auditId', 'clientOrderId', 'brokerOrderId', 'slOrderId', 'mode',
+          'dateIst', 'symbol', 'direction', 'strategyMode', 'marketRegime',
+          'strike', 'lots', 'signalPrice', 'fillPrice', 'slippagePts', 'slippagePct',
+          'totalChargesInr', 'grossPnlInr', 'netPnlInr', 'status', 'createdAt'
+        ])
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.auditId)
+        && data.auditId == auditId
+        && data.clientOrderId is string && data.clientOrderId.size() >= 1 && data.clientOrderId.size() <= 128
+        && data.brokerOrderId is string && data.brokerOrderId.size() >= 1 && data.brokerOrderId.size() <= 128
+        && (!('slOrderId' in data) || (data.slOrderId is string && data.slOrderId.size() <= 128))
+        && data.mode in ['PAPER', 'SEMI_AUTO', 'LIVE']
+        && isValidDateIst(data.dateIst)
+        && data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 32
+        && data.direction in ['BUY_CALL', 'BUY_PUT']
+        && (!('strategyMode' in data) || (data.strategyMode is string && data.strategyMode.size() <= 32))
+        && (!('marketRegime' in data) || (data.marketRegime is string && data.marketRegime.size() <= 32))
+        && data.strike is number && data.strike >= 0 && data.strike <= 200000
+        && data.lots is number && data.lots >= 0 && data.lots <= 500
+        && data.signalPrice is number && data.signalPrice >= 0 && data.signalPrice <= 100000
+        && data.fillPrice is number && data.fillPrice >= 0 && data.fillPrice <= 100000
+        && (!('slippagePts' in data) || data.slippagePts is number)
+        && (!('slippagePct' in data) || data.slippagePct is number)
+        && data.totalChargesInr is number && data.totalChargesInr >= 0
+        && data.grossPnlInr is number
+        && data.netPnlInr is number
+        && data.status is string && data.status.size() >= 1 && data.status.size() <= 40
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMarketArchiveMeta(data, userId, dateIst) {
+      return data.keys().hasAll([
+          'userId', 'dateIst', 'barsRecorded', 'expectedBars', 'completenessPct',
+          'spotClose', 'avgVix', 'approxBytes', 'storageKey', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'dateIst', 'barsRecorded', 'expectedBars', 'completenessPct',
+          'spotClose', 'avgVix', 'approxBytes', 'storageKey', 'createdAt', 'updatedAt'
+        ])
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidDateIst(data.dateIst)
+        && data.dateIst == dateIst
+        && data.barsRecorded is number && data.barsRecorded >= 0 && data.barsRecorded <= 300
+        && data.expectedBars is number && data.expectedBars >= 1 && data.expectedBars <= 120
+        && data.completenessPct is number && data.completenessPct >= 0 && data.completenessPct <= 100
+        && data.spotClose is number && data.spotClose >= 0
+        && data.avgVix is number && data.avgVix >= 0 && data.avgVix <= 150
+        && data.approxBytes is number && data.approxBytes >= 0 && data.approxBytes <= 2000000
+        && data.storageKey is string && data.storageKey.size() >= 1 && data.storageKey.size() <= 160
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRegimePerformanceDoc(data, userId, regimeId) {
+      return data.keys().hasAll([
+          'userId', 'regimeId', 'rolling30dTrades', 'winRatePct', 'netExpectancyInr',
+          'slWickOutRatePct', 'activeRegimeMultiplier', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'regimeId', 'rolling30dTrades', 'winRatePct', 'netExpectancyInr',
+          'netProfitFactor', 'slWickOutRatePct', 'activeRegimeMultiplier',
+          'slAtrWideningPct', 'createdAt', 'updatedAt'
+        ])
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && data.regimeId == regimeId
+        && data.regimeId in [
+          'OPENING_DRIVE', 'TRENDING_EXPANSION', 'MEAN_REVERSION',
+          'HIGH_VOL_SHOCK', 'LUNCH_CHOP', 'EXHAUSTION_REVERSAL'
+        ]
+        && data.rolling30dTrades is number && data.rolling30dTrades >= 0 && data.rolling30dTrades <= 100000
+        && data.winRatePct is number && data.winRatePct >= 0 && data.winRatePct <= 100
+        && data.netExpectancyInr is number
+        && (!('netProfitFactor' in data) || (data.netProfitFactor is number && data.netProfitFactor >= 0))
+        && data.slWickOutRatePct is number && data.slWickOutRatePct >= 0 && data.slWickOutRatePct <= 100
+        && data.activeRegimeMultiplier is number && data.activeRegimeMultiplier >= 0 && data.activeRegimeMultiplier <= 3
+        && (!('slAtrWideningPct' in data) || (data.slAtrWideningPct is number && data.slAtrWideningPct >= 0 && data.slAtrWideningPct <= 50))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection 1: /users/{userId}/mlModelsV2/{modelId} ---
+    match /users/{userId}/mlModelsV2/{modelId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(modelId) && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(modelId)
+        && isValidMlModelVaultV2(incoming(), userId, modelId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(modelId)
+        && isValidMlModelVaultV2(incoming(), userId, modelId)
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().modelId == existing().modelId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'version', 'serializedBytes', 'oosProfitFactor', 'oosRocAuc', 'oosBrierScore',
+          'specialistASummary', 'specialistBSummary', 'plattParams', 'guardrail', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // --- Collection 2: /users/{userId}/executionAudits/{auditId} (Terminal-State Locked Audit Ledger) ---
+    match /users/{userId}/executionAudits/{auditId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(auditId) && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(auditId)
+        && isValidExecutionAuditRecord(incoming(), userId, auditId)
+        && incoming().createdAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(auditId)
+        && isValidExecutionAuditRecord(incoming(), userId, auditId)
+        && existing().userId == request.auth.uid
+        && existing().status == 'OPEN'
+        && incoming().status != 'OPEN'
+        && incoming().userId == existing().userId
+        && incoming().auditId == existing().auditId
+        && incoming().clientOrderId == existing().clientOrderId
+        && incoming().brokerOrderId == existing().brokerOrderId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'totalChargesInr', 'grossPnlInr', 'netPnlInr'
+        ]);
+      allow delete: if false;
+    }
+
+    // --- Collection 3: /users/{userId}/marketArchives/{dateIst} ---
+    match /users/{userId}/marketArchives/{dateIst} {
+      allow get: if isVerifiedOwner(userId) && isValidDateIst(dateIst) && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidDateIst(dateIst)
+        && isValidMarketArchiveMeta(incoming(), userId, dateIst)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && isValidDateIst(dateIst)
+        && isValidMarketArchiveMeta(incoming(), userId, dateIst)
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().dateIst == existing().dateIst
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'barsRecorded', 'expectedBars', 'completenessPct',
+          'spotClose', 'avgVix', 'approxBytes', 'storageKey', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // --- Collection 4: /users/{userId}/regimeStats/{regimeId} ---
+    match /users/{userId}/regimeStats/{regimeId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(regimeId) && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(regimeId)
+        && isValidRegimePerformanceDoc(incoming(), userId, regimeId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(regimeId)
+        && isValidRegimePerformanceDoc(incoming(), userId, regimeId)
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().regimeId == existing().regimeId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'rolling30dTrades', 'winRatePct', 'netExpectancyInr', 'netProfitFactor',
+          'slWickOutRatePct', 'activeRegimeMultiplier', 'slAtrWideningPct', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+  }
+}

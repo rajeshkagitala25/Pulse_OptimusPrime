@@ -1,0 +1,337 @@
+{
+  "entities": {
+    "MlModelVaultV2": {
+      "title": "MlModelVaultV2",
+      "description": "Serialized Two-Specialist Hybrid Brain snapshot (Specialist A GBDT <= 60 KB, Specialist B weights, Platt calibration, walk-forward metrics, and Auto-EOD guardrail state).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "version": {
+          "type": "number"
+        },
+        "schemaVersion": {
+          "type": "number"
+        },
+        "serializedBytes": {
+          "type": "number"
+        },
+        "oosProfitFactor": {
+          "type": "number"
+        },
+        "oosRocAuc": {
+          "type": "number"
+        },
+        "oosBrierScore": {
+          "type": "number"
+        },
+        "specialistASummary": {
+          "type": "object"
+        },
+        "specialistBSummary": {
+          "type": "object"
+        },
+        "plattParams": {
+          "type": "object"
+        },
+        "guardrail": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "modelId",
+        "version",
+        "schemaVersion",
+        "serializedBytes",
+        "oosProfitFactor",
+        "oosRocAuc",
+        "oosBrierScore",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ExecutionAuditRecord": {
+      "title": "ExecutionAuditRecord",
+      "description": "Immutable institutional execution audit record capturing deterministic clientOrderId, broker/SL order IDs, signal vs fill slippage, itemized Indian F&O charges, and Gross vs Net INR P&L.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "auditId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clientOrderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "brokerOrderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "slOrderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["PAPER", "SEMI_AUTO", "LIVE"]
+        },
+        "dateIst": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "symbol": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["BUY_CALL", "BUY_PUT"]
+        },
+        "strategyMode": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "marketRegime": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "strike": {
+          "type": "number"
+        },
+        "lots": {
+          "type": "number"
+        },
+        "signalPrice": {
+          "type": "number"
+        },
+        "fillPrice": {
+          "type": "number"
+        },
+        "slippagePts": {
+          "type": "number"
+        },
+        "slippagePct": {
+          "type": "number"
+        },
+        "totalChargesInr": {
+          "type": "number"
+        },
+        "grossPnlInr": {
+          "type": "number"
+        },
+        "netPnlInr": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "auditId",
+        "clientOrderId",
+        "brokerOrderId",
+        "mode",
+        "dateIst",
+        "symbol",
+        "direction",
+        "strike",
+        "lots",
+        "signalPrice",
+        "fillPrice",
+        "totalChargesInr",
+        "grossPnlInr",
+        "netPnlInr",
+        "status",
+        "createdAt"
+      ]
+    },
+    "MarketArchiveMeta": {
+      "title": "MarketArchiveMeta",
+      "description": "Daily metadata and completeness pointer for recorded 5-minute NSE option-chain snapshots (ATM ± 6 strikes).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "dateIst": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "barsRecorded": {
+          "type": "number"
+        },
+        "expectedBars": {
+          "type": "number"
+        },
+        "completenessPct": {
+          "type": "number"
+        },
+        "spotClose": {
+          "type": "number"
+        },
+        "avgVix": {
+          "type": "number"
+        },
+        "approxBytes": {
+          "type": "number"
+        },
+        "storageKey": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "dateIst",
+        "barsRecorded",
+        "expectedBars",
+        "completenessPct",
+        "spotClose",
+        "avgVix",
+        "approxBytes",
+        "storageKey",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RegimePerformanceDoc": {
+      "title": "RegimePerformanceDoc",
+      "description": "Rolling 30-day regime win rate, expectancy, SL wick-out rate, and active regime multiplier.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "regimeId": {
+          "type": "string",
+          "enum": [
+            "OPENING_DRIVE",
+            "TRENDING_EXPANSION",
+            "MEAN_REVERSION",
+            "HIGH_VOL_SHOCK",
+            "LUNCH_CHOP",
+            "EXHAUSTION_REVERSAL"
+          ]
+        },
+        "rolling30dTrades": {
+          "type": "number"
+        },
+        "winRatePct": {
+          "type": "number"
+        },
+        "netExpectancyInr": {
+          "type": "number"
+        },
+        "netProfitFactor": {
+          "type": "number"
+        },
+        "slWickOutRatePct": {
+          "type": "number"
+        },
+        "activeRegimeMultiplier": {
+          "type": "number"
+        },
+        "slAtrWideningPct": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "regimeId",
+        "rolling30dTrades",
+        "winRatePct",
+        "netExpectancyInr",
+        "slWickOutRatePct",
+        "activeRegimeMultiplier",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/mlModelsV2/{modelId}": {
+      "schema": {
+        "$ref": "#/entities/MlModelVaultV2"
+      },
+      "description": "User-scoped serialized Two-Specialist GBDT + Microstructure model vault snapshots."
+    },
+    "/users/{userId}/executionAudits/{auditId}": {
+      "schema": {
+        "$ref": "#/entities/ExecutionAuditRecord"
+      },
+      "description": "Immutable user-scoped order execution and net-after-charges audit logs."
+    },
+    "/users/{userId}/marketArchives/{dateIst}": {
+      "schema": {
+        "$ref": "#/entities/MarketArchiveMeta"
+      },
+      "description": "User-scoped daily metadata pointers for 5-minute NSE option-chain archives."
+    },
+    "/users/{userId}/regimeStats/{regimeId}": {
+      "schema": {
+        "$ref": "#/entities/RegimePerformanceDoc"
+      },
+      "description": "User-scoped rolling 30-day regime performance and forensic SL calibration stats."
+    }
+  }
+}

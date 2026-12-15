@@ -1,0 +1,32 @@
+┌────────────────────────────────────────────────────────────────────────────┐
+│                     LIVE DATA INGESTION LAYER                              │
+│  Upstox V3 WebSocket (Sub-second Spot, Active Option Ticks, Depth)         │
+│  + 5m REST Enrichment (Full Option Chain OI/Greeks, Futures RVOL, Breadth) │
+└───────────────┬──────────────────────────────────────────┬─────────────────┘
+                │                                          │
+                ▼                                          ▼
+┌────────────────────────────────────────┐   ┌───────────────────────────────┐
+│   5-MIN LIVE OPTION-CHAIN RECORDER     │   │  STRUCTURAL + MICROSTRUCTURE  │
+│   (Archives real ATM±6 strikes, IV,    │   │  FEATURE PIPELINE (35 Feats)  │
+│   OI, Bid/Ask, Futures, VIX daily)     │   │  • 26 Price/15m/PDH/ORB/DTE   │
+└───────────────┬────────────────────────┘   │  • 9 Live OI/PCR/Depth/RVOL   │
+                │                            └──────────────┬────────────────┘
+                │ Real Option Dataset                       │
+                ▼                                           ▼
+┌────────────────────────────────────────┐   ┌───────────────────────────────┐
+│   AUTO-EOD PIPELINE (15:31 IST)        │   │  TWO-SPECIALIST HYBRID BRAIN  │
+│   • Smart Skip + Walk-Forward Test     │   │  • Specialist A: GBDT (26f)   │
+│   • Champion–Challenger Auto-Rollback  │──▶│  • Specialist B: Live OI (9f) │
+│   • Cloud Vault Sync (Zero-Deploy)     │   │  • Calibrated Meta-Blender    │
+└────────────────────────────────────────┘   │  • Regime Matrix + Tiered Gate│
+                                             └──────────────┬────────────────┘
+                                                            │ Approved Signal
+                                                            ▼
+┌────────────────────────────────────────────────────────────────────────────┐
+│            EXECUTION, SIZING & SAFETY LAYER (executionEngine.ts)           │
+│  1. Hard Kill-Switch Pre-Check (Daily Loss, Consec SL, Stale Feed, Margin) │
+│  2. Volatility & Regime Sizing + Strategy Choice (Naked vs Debit Spread)   │
+│  3. Smart Limit-Chase Entry (Limit @ Ask+0.05 → Reprice ×3 → Max Slip 1.5%)│
+│  4. Immediate Broker-Side Protective SL Order + Tick-Driven Broker Trail   │
+│  5. Real Fill Reconciliation + Net-After-Charges & Slippage Audit Log      │
+└────────────────────────────────────────────────────────────────────────────┘
