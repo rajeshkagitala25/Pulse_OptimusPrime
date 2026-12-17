@@ -1,11 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
-  CheckCircle2,
-  Cloud,
+  Lock,
   LogOut,
   RefreshCw,
   ShieldCheck,
+  Wifi,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { OrchestratorCanvas } from './components/OrchestratorCanvas.tsx';
@@ -14,21 +13,24 @@ import { SimpleMlBrainView } from './components/SimpleMlBrainView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { ReadinessTrackerView } from './components/ReadinessTrackerView.tsx';
 import {
-  fetchUserCloudVaultCounts,
-  signInWithGooglePopup,
+  hydrateServerFromCloudVault,
+  isOwnerGoogleUser,
+  readNineFailoverTablesFromFirestore,
+  signInWithGoogleSso,
   signOutFirebase,
   subscribeAuthState,
   subscribeWorkspaceToken,
-  syncExecutionAuditToFirestore,
-  syncMarketArchiveMetaToFirestore,
-  syncModelVaultV2ToFirestore,
+  syncFullCloudVaultBackup,
+  syncModelVaultToFirestore,
+  syncNineFailoverTablesToFirestore,
   syncRegimeStatsToFirestore,
+  syncUserSsoProfile,
+  syncUserSsoToPostgres,
+  trackUserUsageEvent,
+  type FailoverBackupHealthSummary,
+  type UserSsoProfileRecord,
 } from './lib/firebaseClient.ts';
-import type {
-  ExecutionAuditRecord,
-  ExecutionMode,
-  MarketArchiveMeta,
-} from './lib/hybridBrainTypes.ts';
+import type { ExecutionAuditRecord, ExecutionMode, MarketArchiveMeta } from './lib/hybridBrainTypes.ts';
 
 type WorkspaceTab = 'orchestrator' | 'markets' | 'brain' | 'readiness' | 'settings';
 
@@ -40,30 +42,79 @@ const NAV_TABS: Array<{ id: WorkspaceTab; label: string }> = [
   { id: 'settings', label: 'Settings' },
 ];
 
+const GoogleGLogo: React.FC = () => (
+  <svg
+    version="1.1"
+    xmlns="http://www.w3.org/2000/svg"
+    viewBox="0 0 48 48"
+    className="w-3.5 h-3.5 shrink-0"
+    aria-hidden="true"
+  >
+    <path
+      fill="#EA4335"
+      d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+    />
+    <path
+      fill="#4285F4"
+      d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+    />
+    <path
+      fill="#FBBC05"
+      d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+    />
+    <path
+      fill="#34A853"
+      d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+    />
+    <path fill="none" d="M0 0h48v48H0z" />
+  </svg>
+);
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('orchestrator');
   const [overview, setOverview] = useState<any | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [wsLiveConnected, setWsLiveConnected] = useState<boolean>(false);
 
-  // ONLY manual operational control: Paper Trading <-> Direct Upstox Live mode toggle
-  const [showLiveConfirm, setShowLiveConfirm] = useState<boolean>(false);
-  const [switchingMode, setSwitchingMode] = useState<boolean>(false);
-  const [modeFeedback, setModeFeedback] = useState<{ tone: 'info' | 'warn'; text: string } | null>(
+  const [bannerNotice, setBannerNotice] = useState<{ tone: 'info' | 'warn'; text: string } | null>(
     null
   );
 
-  // Firebase Auth & automatic background Cloud Vault sync + in-memory Google Workspace OAuth token
+  // Google Single Sign-On (SSO) + Persisted Profile + 9-Table Firebase Failover Mirror
   const [user, setUser] = useState<User | null>(null);
+  const [ssoProfile, setSsoProfile] = useState<UserSsoProfileRecord | null>(null);
   const [workspaceToken, setWorkspaceToken] = useState<string | null>(null);
-  const [connectingVault, setConnectingVault] = useState<boolean>(false);
-  const lastSyncedModelSigRef = useRef<string>('');
-  const lastSyncedAuditsSigRef = useRef<string>('');
-  const lastSyncedArchivesSigRef = useRef<string>('');
-  const lastSyncedRegimesSigRef = useRef<string>('');
+  const [signingInSso, setSigningInSso] = useState<boolean>(false);
+  const [failoverHealth, setFailoverHealth] = useState<FailoverBackupHealthSummary | null>(null);
+  const [failoverActive, setFailoverActive] = useState<boolean>(false);
 
+  const hydratedForUidRef = useRef<string | null>(null);
+  const lastBackupSigRef = useRef<string>('');
+  const backupInFlightRef = useRef<boolean>(false);
+  const lastFailoverMirrorMsRef = useRef<number>(0);
   const pulseInFlightRef = useRef<boolean>(false);
   const loadedModelVersionRef = useRef<number | null>(null);
+
+  const handleTabSelect = useCallback((tab: WorkspaceTab) => {
+    setActiveTab(tab);
+    void trackUserUsageEvent('TAB_VISIT', tab);
+  }, []);
+
+  const runNineTableFailoverMirror = useCallback(
+    async (targetUser: User | null, force = false): Promise<FailoverBackupHealthSummary | null> => {
+      if (!targetUser || !isOwnerGoogleUser(targetUser)) return null;
+      const now = Date.now();
+      if (!force && now - lastFailoverMirrorMsRef.current < 45_000) {
+        return null;
+      }
+      lastFailoverMirrorMsRef.current = now;
+      const summary = await syncNineFailoverTablesToFirestore(targetUser);
+      setFailoverHealth(summary);
+      return summary;
+    },
+    []
+  );
 
   const loadOverview = useCallback(async (silent = false) => {
     try {
@@ -85,17 +136,11 @@ export default function App() {
     }
   }, []);
 
-  const loadLivePulse = useCallback(async () => {
-    if (pulseInFlightRef.current) return;
-    if (typeof document !== 'undefined' && document.hidden) return;
-    pulseInFlightRef.current = true;
-    try {
-      const res = await fetch('/api/v3/live-pulse');
-      if (!res.ok) return;
-      const pulse = await res.json();
+  const applyLivePulse = useCallback(
+    (pulse: any) => {
+      if (!pulse || typeof pulse !== 'object') return;
       const nextModelVersion: number | null = pulse?.mlLive?.version ?? null;
 
-      // If a brand-new champion model was promoted at 15:31 IST, pull full overview once
       if (
         loadedModelVersionRef.current !== null &&
         nextModelVersion !== null &&
@@ -125,189 +170,278 @@ export default function App() {
                 version: pulse.mlLive?.version ?? prev.mlSummary.version,
                 specialistB: pulse.mlLive?.specialistB ?? prev.mlSummary.specialistB,
                 guardrail: pulse.mlLive?.guardrail ?? prev.mlSummary.guardrail,
+                persistence: pulse.mlLive?.persistence ?? prev.mlSummary.persistence,
               }
             : prev.mlSummary,
         };
       });
+    },
+    [loadOverview]
+  );
+
+  const loadLivePulseFallback = useCallback(async () => {
+    if (pulseInFlightRef.current) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    pulseInFlightRef.current = true;
+    try {
+      const res = await fetch('/api/v3/live-pulse');
+      if (!res.ok) return;
+      const pulse = await res.json();
+      applyLivePulse(pulse);
     } catch {
-      // Transient poll miss ignored; next visible tick recovers cleanly
+      // Transient fallback poll miss ignored
     } finally {
       pulseInFlightRef.current = false;
     }
-  }, [loadOverview]);
+  }, [applyLivePulse]);
 
-  // Initial full hydration + lightweight 2-second live-pulse polling (paused when browser tab is hidden)
+  // 1. Initial full overview load + Real-Time Browser WebSocket (`/ws/v3`) for sub-second updates
   useEffect(() => {
     void loadOverview(false);
-    const interval = setInterval(() => {
-      void loadLivePulse();
-    }, 2000);
+
+    let disposed = false;
+    let socket: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectAttempt = 0;
+
+    const connectWs = () => {
+      if (disposed || typeof window === 'undefined') return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${proto}//${window.location.host}/ws/v3`;
+      try {
+        socket = new WebSocket(wsUrl);
+      } catch {
+        setWsLiveConnected(false);
+        return;
+      }
+
+      socket.onopen = () => {
+        reconnectAttempt = 0;
+        setWsLiveConnected(true);
+      };
+
+      socket.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as { type?: string; data?: unknown };
+          if ((msg.type === 'PULSE_SNAPSHOT' || msg.type === 'PULSE_UPDATE') && msg.data) {
+            applyLivePulse(msg.data);
+          }
+        } catch {
+          // Ignore malformed frame
+        }
+      };
+
+      socket.onerror = () => {
+        setWsLiveConnected(false);
+      };
+
+      socket.onclose = () => {
+        setWsLiveConnected(false);
+        if (disposed) return;
+        const delayMs = Math.min(10_000, 1_000 * Math.pow(1.6, reconnectAttempt));
+        reconnectAttempt += 1;
+        reconnectTimer = setTimeout(connectWs, delayMs);
+      };
+    };
+
+    connectWs();
+
+    // Quiet 5s HTTP fallback ONLY if WebSocket is currently disconnected
+    const fallbackTimer = setInterval(() => {
+      if (!socket || socket.readyState !== WebSocket.OPEN) {
+        void loadLivePulseFallback();
+      }
+    }, 5_000);
+
     const handleVisibility = () => {
       if (typeof document !== 'undefined' && !document.hidden) {
-        void loadLivePulse();
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'REQUEST_PULSE' }));
+        } else {
+          void loadLivePulseFallback();
+        }
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
-    return () => {
-      clearInterval(interval);
-      document.removeEventListener('visibilitychange', handleVisibility);
-    };
-  }, [loadOverview, loadLivePulse]);
 
+    return () => {
+      disposed = true;
+      clearInterval(fallbackTimer);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (socket) {
+        try {
+          socket.close();
+        } catch {
+          // Ignore close error
+        }
+      }
+    };
+  }, [loadOverview, applyLivePulse, loadLivePulseFallback]);
+
+  // 2. Persistent Google Single Sign-On (SSO) Listener + Profile Persistence + Automatic Failover Check
   useEffect(() => {
     const unsubAuth = subscribeAuthState((u) => {
       setUser(u);
       if (!u) {
-        lastSyncedModelSigRef.current = '';
-        lastSyncedAuditsSigRef.current = '';
-        lastSyncedArchivesSigRef.current = '';
-        lastSyncedRegimesSigRef.current = '';
+        setSsoProfile(null);
+        setFailoverActive(false);
+        hydratedForUidRef.current = null;
+        lastBackupSigRef.current = '';
+        return;
       }
+
+      const isNewSession = hydratedForUidRef.current !== u.uid;
+      hydratedForUidRef.current = u.uid;
+
+      void (async () => {
+        try {
+          const [pgProfile, fsProfile] = await Promise.all([
+            syncUserSsoToPostgres(u, isNewSession),
+            syncUserSsoProfile(u, isNewSession).catch(() => null),
+          ]);
+          const resolvedProfile = pgProfile || fsProfile;
+          if (resolvedProfile) {
+            setSsoProfile(resolvedProfile);
+          } else {
+            setSsoProfile({
+              userId: u.uid,
+              email: u.email || '',
+              displayName: u.displayName || u.email || 'Google User',
+              photoURL: u.photoURL || '',
+              providerId: 'google.com',
+              role: isOwnerGoogleUser(u) ? 'OWNER' : 'VIEWER',
+              loginCount: 1,
+              lastDeviceHint: 'Web Session',
+            });
+          }
+        } catch {
+          setSsoProfile({
+            userId: u.uid,
+            email: u.email || '',
+            displayName: u.displayName || u.email || 'Google User',
+            photoURL: u.photoURL || '',
+            providerId: 'google.com',
+            role: isOwnerGoogleUser(u) ? 'OWNER' : 'VIEWER',
+            loginCount: 1,
+            lastDeviceHint: 'Web Session',
+          });
+        }
+
+        // Owner SSO: Check PostgreSQL health. Read Firebase failover backup ONLY if PostgreSQL is unreachable;
+        // otherwise mirror all 9 canonical PostgreSQL tables asynchronously to Firebase failover collections.
+        if (isNewSession && isOwnerGoogleUser(u)) {
+          try {
+            const dbRes = await fetch('/api/db/status');
+            const dbJson = (await dbRes.json().catch(() => ({}))) as {
+              postgres?: { connected?: boolean; status?: string };
+            };
+            const pgUp = Boolean(dbJson.postgres?.connected);
+
+            if (!pgUp) {
+              const fallback = await readNineFailoverTablesFromFirestore(u);
+              if (fallback && fallback.health.mirroredTablesCount > 0) {
+                setFailoverActive(true);
+                setFailoverHealth(fallback.health);
+                setBannerNotice({
+                  tone: 'warn',
+                  text: `PostgreSQL unreachable — Failover Mode active (loaded ${fallback.health.mirroredTablesCount}/9 Firebase backup tables).`,
+                });
+              }
+              const hydrated = await hydrateServerFromCloudVault(u);
+              if (hydrated.ok && (hydrated.mergedAudits > 0 || hydrated.mergedSamples > 0)) {
+                await loadOverview(true);
+              }
+            } else {
+              setFailoverActive(false);
+              await runNineTableFailoverMirror(u, true);
+              await syncFullCloudVaultBackup(u).catch(() => undefined);
+            }
+          } catch {
+            // Silent recovery; continuous backup will retry on next state change
+          }
+        }
+      })();
     });
+
     const unsubToken = subscribeWorkspaceToken((tok) => {
       setWorkspaceToken(tok);
     });
+
     return () => {
       unsubAuth();
       unsubToken();
     };
-  }, []);
+  }, [loadOverview, runNineTableFailoverMirror]);
 
-  // Automatically sync only changed Cloud Vault collections in the background
+  // 3. Continuous Asynchronous 9-Table Failover Mirror on State Changes (Owner SSO)
   useEffect(() => {
-    if (!user || !overview) return;
+    if (!user || !overview || !isOwnerGoogleUser(user)) return;
+    if (backupInFlightRef.current) return;
+
     const audits: ExecutionAuditRecord[] = overview.execution?.audits ?? [];
     const archives: MarketArchiveMeta[] = overview.recorder?.archives ?? [];
+    const eventsCount = overview.autonomous?.recentEvents?.length ?? 0;
+    const latestEventId = overview.autonomous?.recentEvents?.[0]?.id ?? '';
 
-    const modelSig = `${user.uid}|${overview.mlSummary?.modelId ?? ''}|${
-      overview.mlSummary?.version ?? 0
-    }|${overview.mlSummary?.specialistB?.totalMicrostructureSamples ?? 0}`;
-    const auditsSig = `${user.uid}|${audits
-      .slice(0, 4)
-      .map((a) => `${a.auditId}:${a.status}`)
-      .join(',')}`;
-    const archivesSig = `${user.uid}|${archives[0]?.dateIst ?? ''}:${
-      archives[0]?.barsRecorded ?? 0
-    }`;
-    const regimesSig = `${user.uid}|${audits.length}|${overview.execution?.totals?.resolvedCount ?? 0}`;
+    const sig = [
+      user.uid,
+      overview.mlSummary?.version ?? 0,
+      overview.mlSummary?.specialistB?.totalMicrostructureSamples ?? 0,
+      audits.length,
+      audits[0]?.auditId ?? '',
+      audits[0]?.status ?? '',
+      audits[0]?.stopLossPrice ?? '',
+      audits[0]?.exitPrice ?? '',
+      audits[0]?.endTimeIst ?? '',
+      archives[0]?.dateIst ?? '',
+      archives[0]?.barsRecorded ?? 0,
+      eventsCount,
+      latestEventId,
+    ].join('|');
 
-    const shouldSyncModel = modelSig !== lastSyncedModelSigRef.current;
-    const shouldSyncAudits = auditsSig !== lastSyncedAuditsSigRef.current;
-    const shouldSyncArchives = archivesSig !== lastSyncedArchivesSigRef.current;
-    const shouldSyncRegimes = regimesSig !== lastSyncedRegimesSigRef.current;
-
-    if (!shouldSyncModel && !shouldSyncAudits && !shouldSyncArchives && !shouldSyncRegimes) {
-      return;
-    }
-
-    if (shouldSyncModel) lastSyncedModelSigRef.current = modelSig;
-    if (shouldSyncAudits) lastSyncedAuditsSigRef.current = auditsSig;
-    if (shouldSyncArchives) lastSyncedArchivesSigRef.current = archivesSig;
-    if (shouldSyncRegimes) lastSyncedRegimesSigRef.current = regimesSig;
+    if (sig === lastBackupSigRef.current) return;
+    lastBackupSigRef.current = sig;
+    backupInFlightRef.current = true;
 
     void (async () => {
-      if (shouldSyncModel) {
-        try {
-          const modelRes = await fetch('/api/ml/model');
-          if (modelRes.ok) {
-            const modelData = await modelRes.json();
-            if (modelData.model) {
-              await syncModelVaultV2ToFirestore(user.uid, modelData.model);
-            }
-          }
-        } catch {
-          // Silent background cloud persistence retry on next state change
+      try {
+        await runNineTableFailoverMirror(user, false);
+        await syncFullCloudVaultBackup(user).catch(() => undefined);
+        if (overview.mlSummary) {
+          await syncModelVaultToFirestore(user.uid, overview.mlSummary).catch(() => undefined);
         }
-      }
-      if (shouldSyncAudits) {
-        for (const audit of audits.slice(0, 4)) {
-          try {
-            await syncExecutionAuditToFirestore(user.uid, audit);
-          } catch {
-            // Silent background cloud persistence retry on next state change
-          }
+        if (Array.isArray(overview.regimeStats) && overview.regimeStats.length > 0) {
+          await syncRegimeStatsToFirestore(user.uid, overview.regimeStats).catch(() => undefined);
         }
-      }
-      if (shouldSyncArchives && archives[0]) {
-        try {
-          await syncMarketArchiveMetaToFirestore(user.uid, archives[0]);
-        } catch {
-          // Silent background cloud persistence retry on next state change
-        }
-      }
-      if (shouldSyncRegimes && Array.isArray(overview.regimeStats) && overview.regimeStats.length > 0) {
-        try {
-          await syncRegimeStatsToFirestore(user.uid, overview.regimeStats);
-        } catch {
-          // Silent background cloud persistence retry on next state change
-        }
+      } finally {
+        backupInFlightRef.current = false;
       }
     })();
-  }, [user, overview]);
+  }, [user, overview, runNineTableFailoverMirror]);
 
-  const handleSignIn = async () => {
-    setConnectingVault(true);
+  const handleGoogleSsoSignIn = async () => {
+    setSigningInSso(true);
+    setBannerNotice(null);
     try {
-      const signedUser = await signInWithGooglePopup();
-      const counts = await fetchUserCloudVaultCounts(signedUser.uid);
-      setModeFeedback({
+      const { user: signedUser, accessToken } = await signInWithGoogleSso();
+      const wsLabel = accessToken ? ' + Google Tasks & Gmail active' : '';
+      setBannerNotice({
         tone: 'info',
-        text: `Cloud Vault connected (${counts.modelsCount} models · ${counts.auditsCount} audits). Automatic background sync is active.`,
+        text: isOwnerGoogleUser(signedUser)
+          ? `Signed in via Google SSO (${signedUser.email}). PostgreSQL primary + 9-table Firebase failover active${wsLabel}.`
+          : `Signed in via Google SSO (${signedUser.email}) in Read-Only Viewer mode${wsLabel}.`,
       });
     } catch (err) {
-      setModeFeedback({
+      setBannerNotice({
         tone: 'warn',
-        text: err instanceof Error ? `Cloud sign-in cancelled: ${err.message}` : 'Cloud sign-in cancelled.',
+        text:
+          err instanceof Error
+            ? `Google SSO sign-in cancelled: ${err.message}`
+            : 'Google SSO sign-in cancelled.',
       });
     } finally {
-      setConnectingVault(false);
-    }
-  };
-
-  const handleSwitchExecutionMode = async (targetMode: 'PAPER' | 'LIVE', confirmed = false) => {
-    if (targetMode === 'LIVE' && !confirmed) {
-      setShowLiveConfirm(true);
-      return;
-    }
-
-    setSwitchingMode(true);
-    setModeFeedback(null);
-    try {
-      const res = await fetch('/api/execution/mode', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: targetMode,
-          confirmNonPaper: targetMode === 'LIVE' && confirmed,
-          enableBrokerDispatch: false,
-          confirmBrokerDispatch: false,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setModeFeedback({
-          tone: 'warn',
-          text: data?.message || data?.error || 'Could not switch execution mode.',
-        });
-      } else {
-        setShowLiveConfirm(false);
-        setModeFeedback({
-          tone: 'info',
-          text:
-            data?.message ||
-            (targetMode === 'LIVE'
-              ? 'Live Execution enabled in Shadow Paper Mode (zero real Upstox orders).'
-              : 'Switched back to isolated Paper Trading.'),
-        });
-        await loadOverview(true);
-      }
-    } catch (err) {
-      setModeFeedback({
-        tone: 'warn',
-        text: err instanceof Error ? err.message : 'Mode switch request failed.',
-      });
-    } finally {
-      setSwitchingMode(false);
+      setSigningInSso(false);
     }
   };
 
@@ -315,7 +449,6 @@ export default function App() {
   const liveBrokerDispatchEnabled = Boolean(
     overview?.execution?.liveBrokerDispatchEnabled ?? overview?.settings?.liveBrokerDispatchEnabled
   );
-  const isLiveMode = executionMode !== 'PAPER';
   const autonomous = overview?.autonomous ?? null;
   const wsFeed = overview?.wsFeed ?? null;
   const tickBook: Array<{
@@ -325,9 +458,6 @@ export default function App() {
     changePct?: number;
     liveSource?: string;
   }> = overview?.tickBook ?? [];
-  const upstoxTokenConfigured = Boolean(
-    overview?.upstoxLifecycle?.hasActiveToken || autonomous?.upstoxTokenConfigured
-  );
 
   const liveBannerQuotes = [
     { key: 'NSE_INDEX|Nifty 50', label: 'NIFTY 50' },
@@ -344,22 +474,37 @@ export default function App() {
     };
   });
 
-  const feedModeLabel =
-    wsFeed?.mode === 'LIVE_UPSTOX_V3'
-      ? 'Upstox V3 WebSocket'
-      : wsFeed?.mode === 'LIVE_UPSTOX_REST'
-      ? 'Upstox Live Stream'
-      : 'Awaiting Upstox Token';
-  const watchdogHealthy = Boolean(wsFeed && !wsFeed.staleBlocked && wsFeed.connected);
-  const watchdogAwaitingFeed = Boolean(
-    wsFeed && !wsFeed.connected && !wsFeed.liveDataActive && !wsFeed.staleBlocked
+  const marketClosedPaused = Boolean(
+    wsFeed?.marketClosedPaused || wsFeed?.mode === 'MARKET_CLOSED_PAUSED'
   );
+  const feedModeLabel = marketClosedPaused
+    ? 'Market Closed · Upstox Paused'
+    : wsFeed?.mode === 'LIVE_UPSTOX_V3'
+    ? 'Upstox V3 WebSocket'
+    : wsFeed?.mode === 'LIVE_UPSTOX_REST'
+    ? 'Upstox Live Stream'
+    : 'Awaiting Daily Token';
+  const watchdogHealthy = Boolean(
+    wsFeed && !marketClosedPaused && !wsFeed.staleBlocked && wsFeed.connected
+  );
+  const watchdogAwaitingFeed = Boolean(
+    wsFeed && !marketClosedPaused && !wsFeed.connected && !wsFeed.liveDataActive && !wsFeed.staleBlocked
+  );
+
+  const executionBadgeText =
+    executionMode === 'PAPER'
+      ? 'Paper Trading · Locked'
+      : executionMode === 'SEMI_AUTO'
+      ? 'Semi-Auto Shadow · Locked'
+      : liveBrokerDispatchEnabled
+      ? 'Upstox Live · Locked'
+      : 'Live Shadow (Paper) · Locked';
 
   return (
     <div className="min-h-screen bg-[#090B10] text-slate-100 flex flex-col">
-      {/* Strict 3-Zone Top Bar: Wordmark | 3 Plain-Text Nav Links | 1 Primary Action */}
+      {/* Strict 3-Zone Top Bar: Wordmark | Nav Links | Google SSO Account */}
       <header className="sticky top-0 z-30 h-16 bg-[#090B10]/95 backdrop-blur border-b border-slate-800/80">
-        <div className="max-w-[1320px] mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-6">
+        <div className="max-w-[1320px] mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-4">
           {/* Left: Brand Wordmark */}
           <div className="flex items-center gap-2.5 shrink-0">
             <div className="w-7 h-7 rounded-md bg-blue-600 flex items-center justify-center text-white font-bold text-xs tracking-tight">
@@ -375,7 +520,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* Center: 3 Clean Text Nav Links with Subtle Active Underline */}
+          {/* Center: Clean Text Nav Links with Subtle Active Underline */}
           <nav aria-label="Primary views" className="hidden md:flex items-center gap-7 h-full">
             {NAV_TABS.map((tab) => {
               const active = activeTab === tab.id;
@@ -383,7 +528,7 @@ export default function App() {
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setActiveTab(tab.id)}
+                  onClick={() => handleTabSelect(tab.id)}
                   className={`relative h-full inline-flex items-center text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
                     active ? 'text-white' : 'text-slate-400 hover:text-slate-100'
                   }`}
@@ -397,26 +542,52 @@ export default function App() {
             })}
           </nav>
 
-          {/* Right: 1 Clean Account Action */}
+          {/* Right: Google Single Sign-On (SSO) Account Control */}
           <div className="flex items-center shrink-0">
             {user ? (
-              <button
-                type="button"
-                onClick={() => void signOutFirebase()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-[#141A28] hover:bg-slate-800 text-slate-200 border border-slate-800 rounded-lg transition-colors whitespace-nowrap"
-              >
-                <LogOut className="w-3.5 h-3.5 text-slate-400" />
-                Cloud Auto-Sync On
-              </button>
+              <div className="inline-flex items-center gap-2 bg-[#141A28] border border-slate-800 rounded-lg pl-2 pr-2.5 py-1.5">
+                {user.photoURL ? (
+                  <img
+                    src={user.photoURL}
+                    alt={user.displayName || 'Google account'}
+                    referrerPolicy="no-referrer"
+                    className="w-6 h-6 rounded-full object-cover border border-slate-700"
+                  />
+                ) : (
+                  <div className="w-6 h-6 rounded-full bg-blue-600/30 border border-blue-500/40 flex items-center justify-center text-[11px] font-semibold text-blue-200">
+                    {(user.displayName || user.email || 'U').slice(0, 1).toUpperCase()}
+                  </div>
+                )}
+                <div className="hidden sm:flex flex-col leading-tight max-w-[140px]">
+                  <span className="text-[11px] font-medium text-white truncate">
+                    {ssoProfile?.displayName || user.displayName || user.email}
+                  </span>
+                  <span className="text-[10px] text-emerald-400">
+                    {ssoProfile?.role === 'OWNER'
+                      ? workspaceToken
+                        ? 'SSO · Cloud + Workspace'
+                        : 'SSO · Cloud Sync'
+                      : 'SSO · Read-Only'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  title="Sign out of Google SSO"
+                  onClick={() => void signOutFirebase()}
+                  className="p-1 text-slate-400 hover:text-white rounded transition-colors"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
+              </div>
             ) : (
               <button
                 type="button"
-                disabled={connectingVault}
-                onClick={() => void handleSignIn()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition-colors whitespace-nowrap disabled:opacity-50"
+                disabled={signingInSso}
+                onClick={() => void handleGoogleSsoSignIn()}
+                className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium bg-white hover:bg-slate-100 text-[#1f1f1f] border border-slate-300 rounded-lg shadow-sm transition-colors whitespace-nowrap disabled:opacity-50"
               >
-                <Cloud className="w-3.5 h-3.5" />
-                {connectingVault ? 'Connecting…' : 'Enable Cloud Sync'}
+                <GoogleGLogo />
+                <span>{signingInSso ? 'Signing in…' : 'Sign in with Google'}</span>
               </button>
             )}
           </div>
@@ -424,15 +595,15 @@ export default function App() {
       </header>
 
       {/* Mobile Tab Bar */}
-      <div className="md:hidden border-b border-slate-800/80 bg-[#090B10] px-4 flex items-center gap-6">
+      <div className="md:hidden border-b border-slate-800/80 bg-[#090B10] px-4 flex items-center gap-5 overflow-x-auto">
         {NAV_TABS.map((tab) => {
           const active = activeTab === tab.id;
           return (
             <button
               key={tab.id}
               type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`relative py-3 text-xs font-medium whitespace-nowrap ${
+              onClick={() => handleTabSelect(tab.id)}
+              className={`relative py-3 text-xs font-medium whitespace-nowrap shrink-0 ${
                 active ? 'text-white' : 'text-slate-400'
               }`}
             >
@@ -446,14 +617,14 @@ export default function App() {
       </div>
 
       {/* Main Content Container */}
-      <main className="flex-1 w-full max-w-[1320px] mx-auto px-4 sm:px-6 py-7 space-y-7">
-        {/* ONLY Manual Operational Control: Paper Trading <-> Direct Upstox Live */}
+      <main className="flex-1 w-full max-w-[1320px] mx-auto px-4 sm:px-6 py-6 space-y-6">
+        {/* Live Engine Strip + Strictly Read-Only Locked Execution Mode Badge */}
         {overview && (
           <section
-            aria-label="Execution Routing Switch"
+            aria-label="Live Engine Status"
             className="bg-[#10141E] border border-slate-800/80 rounded-xl px-5 py-3.5 space-y-3"
           >
-            <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
                 <span className="font-semibold text-white">AstraQ Engine</span>
                 <span className="text-slate-700">·</span>
@@ -462,51 +633,18 @@ export default function App() {
                 </span>
               </div>
 
-              <div className="flex items-center gap-3">
-                <span className="text-xs text-slate-500 hidden sm:inline">Execution</span>
-                <div className="inline-flex items-center p-1 bg-[#090B10] border border-slate-800 rounded-lg">
-                  <button
-                    type="button"
-                    disabled={switchingMode}
-                    onClick={() => {
-                      setShowLiveConfirm(false);
-                      if (isLiveMode) void handleSwitchExecutionMode('PAPER', false);
-                    }}
-                    className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                      !isLiveMode
-                        ? 'bg-blue-600 text-white'
-                        : 'text-slate-400 hover:text-slate-100'
-                    }`}
-                  >
-                    Paper Trading
-                  </button>
-                  <button
-                    type="button"
-                    disabled={switchingMode}
-                    onClick={() => {
-                      if (!isLiveMode) void handleSwitchExecutionMode('LIVE', false);
-                    }}
-                    className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                      isLiveMode
-                        ? liveBrokerDispatchEnabled
-                          ? 'bg-emerald-600 text-white'
-                          : 'bg-amber-600 text-white'
-                        : 'text-slate-400 hover:text-slate-100'
-                    }`}
-                  >
-                    {!isLiveMode
-                      ? 'Live Execution'
-                      : executionMode === 'SEMI_AUTO'
-                      ? 'Semi-Auto (Shadow)'
-                      : liveBrokerDispatchEnabled
-                      ? 'Upstox Live (Real Orders)'
-                      : 'Live Shadow (Paper)'}
-                  </button>
-                </div>
+              <div className="flex items-center gap-2.5 text-xs">
+                <span
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#090B10] border border-slate-800 text-amber-300 font-medium whitespace-nowrap"
+                  title="Settings are locked read-only across all devices"
+                >
+                  <Lock className="w-3.5 h-3.5 text-amber-400" />
+                  {executionBadgeText}
+                </span>
               </div>
             </div>
 
-            {/* Live Market Stream Ticker & Watchdog Strip (active in both Paper & Live modes) */}
+            {/* Live Market Stream Ticker & Real-Time WebSocket Strip */}
             <div className="pt-2.5 border-t border-slate-800/70 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 text-xs">
               <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 font-mono-num">
                 {liveBannerQuotes.map((q) => (
@@ -540,8 +678,19 @@ export default function App() {
 
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono-num">
                 <span
+                  className={`inline-flex items-center gap-1 ${
+                    wsLiveConnected ? 'text-emerald-400 font-medium' : 'text-amber-400'
+                  }`}
+                >
+                  <Wifi className="w-3 h-3" />
+                  {wsLiveConnected ? 'WS Push Live' : 'HTTP Fallback'}
+                </span>
+                <span className="text-slate-700">·</span>
+                <span
                   className={
-                    wsFeed?.liveDataActive
+                    marketClosedPaused
+                      ? 'text-amber-300 font-medium'
+                      : wsFeed?.liveDataActive
                       ? 'text-emerald-400 font-medium'
                       : 'text-slate-400'
                   }
@@ -551,14 +700,20 @@ export default function App() {
                 <span className="text-slate-700">·</span>
                 <span
                   className={
-                    watchdogHealthy
+                    marketClosedPaused
+                      ? 'text-slate-400'
+                      : watchdogHealthy
                       ? 'text-emerald-400'
                       : watchdogAwaitingFeed
                       ? 'text-amber-400'
                       : 'text-rose-400 font-medium'
                   }
                 >
-                  {watchdogHealthy
+                  {marketClosedPaused
+                    ? wsFeed?.nextResumeIstLabel
+                      ? `Resumes ${wsFeed.nextResumeIstLabel}`
+                      : '08:30–15:50 IST Only'
+                    : watchdogHealthy
                     ? `Watchdog OK (${Math.max(0, Math.round((wsFeed?.lastTickAgeMs ?? 0) / 100) / 10).toFixed(1)}s)`
                     : watchdogAwaitingFeed
                     ? 'Awaiting Live Feed'
@@ -571,55 +726,21 @@ export default function App() {
               </div>
             </div>
 
-            {showLiveConfirm && !isLiveMode && (
-              <div className="bg-[#090B10] border border-slate-700/80 rounded-lg p-4 flex flex-wrap items-center justify-between gap-4 text-xs">
-                <div className="space-y-1 max-w-2xl">
-                  <div className="font-semibold text-white flex items-center gap-1.5">
-                    {upstoxTokenConfigured ? (
-                      <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                    ) : (
-                      <AlertTriangle className="w-4 h-4 text-amber-400" />
-                    )}
-                    Enable Live Execution in Shadow Paper Mode (No Upstox Orders)
-                  </div>
-                  <p className="text-slate-400 leading-relaxed">
-                    Runs the full Live NSE execution pipeline (live Upstox V3 market stream, 09:25–14:45 IST live entry window, Smart Limit-Chase, exact F&amp;O charges &amp; kill-switches) using virtual paper fills. <span className="text-slate-200 font-medium">Zero real orders will be placed into your Upstox account</span> until you explicitly unlock Upstox Broker Order Dispatch in Settings.
-                  </p>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setShowLiveConfirm(false)}
-                    className="px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white bg-[#141A28] border border-slate-700 rounded-md"
-                  >
-                    Stay in Paper
-                  </button>
-                  <button
-                    type="button"
-                    disabled={switchingMode}
-                    onClick={() => void handleSwitchExecutionMode('LIVE', true)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-amber-600 hover:bg-amber-500 text-white rounded-md disabled:opacity-40"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    {switchingMode ? 'Enabling…' : 'Enable Live Shadow (Paper)'}
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {modeFeedback && (
+            {bannerNotice && (
               <div
                 className={`rounded-lg px-3.5 py-2 text-xs flex items-center justify-between gap-4 border ${
-                  modeFeedback.tone === 'warn'
+                  bannerNotice.tone === 'warn'
                     ? 'bg-amber-950/20 border-amber-800/60 text-amber-200'
                     : 'bg-[#090B10] border-slate-800 text-slate-200'
                 }`}
               >
-                <span>{modeFeedback.text}</span>
+                <span className="inline-flex items-center gap-2">
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  {bannerNotice.text}
+                </span>
                 <button
                   type="button"
-                  onClick={() => setModeFeedback(null)}
+                  onClick={() => setBannerNotice(null)}
                   className="text-slate-400 hover:text-white text-xs whitespace-nowrap"
                 >
                   Dismiss
@@ -636,7 +757,7 @@ export default function App() {
               Starting AstraQ Engine…
             </div>
             <p className="text-xs text-slate-500">
-              Connecting NIFTY, BANKNIFTY, SENSEX, and Top 10 NSE stocks in isolated Paper mode.
+              Connecting NIFTY, BANKNIFTY, SENSEX, and Top 10 NSE stocks in Live Shadow Paper mode.
             </p>
           </div>
         ) : loadError && !overview ? (
@@ -663,6 +784,8 @@ export default function App() {
                   avgSlippagePct: overview.execution?.totals?.avgSlippagePct ?? 0,
                   grossPnlInr: overview.execution?.totals?.grossPnlInr ?? 0,
                   totalChargesInr: overview.execution?.totals?.totalChargesInr ?? 0,
+                  realizedNetPnlInr: overview.execution?.totals?.realizedNetPnlInr ?? 0,
+                  unrealizedNetPnlInr: overview.execution?.totals?.unrealizedNetPnlInr ?? 0,
                   netPnlInr: overview.execution?.totals?.netPnlInr ?? 0,
                   winRatePct: overview.execution?.totals?.winRatePct ?? 0,
                 }}
@@ -693,6 +816,8 @@ export default function App() {
               <ReadinessTrackerView
                 user={user}
                 workspaceToken={workspaceToken}
+                signingInSso={signingInSso}
+                onRequestSso={handleGoogleSsoSignIn}
               />
             )}
 
@@ -701,6 +826,12 @@ export default function App() {
                 settings={overview.settings ?? null}
                 upstoxLifecycle={overview.upstoxLifecycle ?? null}
                 secretsConfigured={overview.secretsConfigured ?? null}
+                ssoProfile={ssoProfile}
+                user={user}
+                failoverHealth={failoverHealth}
+                failoverActive={failoverActive}
+                onMirrorFailoverNow={() => runNineTableFailoverMirror(user, true)}
+                onRequestSso={handleGoogleSsoSignIn}
                 onUpdated={() => loadOverview(true)}
               />
             )}

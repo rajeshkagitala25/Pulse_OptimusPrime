@@ -1,0 +1,332 @@
+﻿Draft: Multi-agent Indian market analysis and order system
+1. Executive summary
+Build this first as a paper-trading research and decision-support platform. On each NSE trading day, it should gather market data, have independent strategy agents produce structured trade proposals, and let a deterministic orchestrator validate, rank, and simulate those proposals.
+For a prototype capped at ₹5,000, do not begin with live order execution. It introduces broker integration, market-data licensing, cybersecurity, operational risk, and regulatory questions that a small prototype budget cannot properly cover. You can still test the full decision loop—including proposed entry, target, stop, position size, stop adjustments, and simulated fills—without placing real orders.
+For production, build live execution only after a broker and qualified Indian securities-law/compliance counsel confirm the specific product structure, broker integration model, exchange requirements, and whether the service needs registration or exchange empanelment.
+2. The first design choice: what are you selling?
+The product’s regulatory position depends on what it does and who can use it.
+Product mode
+	What it does
+	Planning view
+	Personal research tool
+	You analyse data for your own use and paper trade
+	Best prototype scope
+	User-directed execution tool
+	A user connects their own broker account and approves trades
+	Requires broker-specific review and controls
+	Multiuser recommendations or automated trades
+	The platform generates or executes recommendations for customers
+	Treat as a regulated product until counsel confirms otherwise
+	SEBI’s retail algo framework describes brokers as the principal and algo providers as their agents when they use broker APIs. It calls for broker-specific APIs, OAuth and two-factor authentication, order identification, and exchange permission for algos. Exchange standards also address static IP mapping and hosting. SEBI circular on safer retail algorithmic trading, NSE implementation standards
+NSE’s FAQ says strategies from empanelled providers are hosted on the trading member’s server, while a tech-savvy client’s own algo is hosted at the client end; it also says that API-originated orders count as algo orders and require appropriate tagging. The FAQ describes a 10 orders-per-second threshold for the specified registration treatment. These details are implementation-specific and may change, so they need to be rechecked with the broker and exchange before live use. NSE Retail Algo FAQ
+If you provide paid securities research, buy/sell recommendations, or price targets, get advice on Research Analyst and Investment Adviser requirements before offering that service. SEBI’s Research Analyst rules require recommendations to be supported by relevant analysis and address the use of AI in research services. SEBI Research Analysts Regulations, amended November 25, 2025, SEBI guidelines for Research Analysts
+3. Recommended agents
+Keep agents loosely coupled through a common proposal format. Each one should receive the same timestamped market snapshot and publish a proposal, evidence, and confidence score. Agents should not place orders or modify one another’s outputs.
+Agent
+	What it analyses
+	Output
+	Market calendar and session agent
+	Trading day, exchange hours, holidays, special sessions, data freshness
+	Session state; trading permitted or paused
+	Market regime agent
+	Index trend, volatility, breadth, gap, sector strength, risk-on/risk-off conditions
+	Regime label and allowed strategy types
+	Price action and trend agent
+	Trend, support/resistance, opening range, VWAP, volume, ATR, momentum
+	Long/short/neutral proposal with setup evidence
+	Mean reversion agent
+	Distance from VWAP or bands, volatility, failed breakouts, liquidity
+	Reversion proposal or abstain
+	Event and fundamentals agent
+	Results, corporate actions, earnings dates, macro events, material news
+	Event flags and affected instruments
+	Market quality agent
+	Spread, volume, depth if licensed, price gaps, illiquidity, stale or inconsistent data
+	Tradability score and reject reasons
+	Risk and sizing agent
+	Per-trade risk, portfolio exposure, sector concentration, daily loss budget
+	Maximum permitted quantity and risk
+	Order proposal agent
+	Combines strategy inputs into a standard proposed order
+	Entry, target, stop, quantity, time limit, rationale
+	Orchestrator and validation service
+	Applies hard rules, conflict resolution, duplicate checks, permissions and execution state
+	Reject, paper execute, or—only after production clearance—send through broker adapter
+	Monitoring and audit agent
+	Watches data, proposals, order acknowledgements, fills, stops, errors and risk limits
+	Alerts, halt signals, immutable audit events
+	Start with three strategy agents—trend, mean reversion, and event/risk—plus deterministic data, risk, and orchestration services. Adding many language-model agents at the outset can add cost and disagreement without proving that it improves results.
+Use language models to summarize news or explain a proposal, if at all. Do not let a language model invent prices or directly submit orders. Calculate prices and quantities with versioned, testable rules.
+4. What each proposal should contain
+Require the same machine-readable schema from every strategy agent:
+{
+  "proposal_id": "unique-id",
+  "strategy_id": "trend-v1",
+  "instrument": "example-symbol",
+  "exchange": "NSE",
+  "side": "BUY",
+  "order_type": "LIMIT",
+  "valid_from": "timestamp",
+  "expires_at": "timestamp",
+  "entry": {"price": 0, "rule": "rule description"},
+  "stop_loss": {"price": 0, "rule": "rule description"},
+  "targets": [{"price": 0, "quantity_fraction": 1.0}],
+  "quantity": 0,
+  "max_loss_inr": 0,
+  "time_in_force": "DAY",
+  "confidence": 0.0,
+  "evidence": ["timestamped evidence"],
+  "invalidation_conditions": ["condition"],
+  "data_snapshot_id": "immutable-reference",
+  "model_or_rule_version": "version",
+  "status": "PROPOSED"
+}
+For every proposal, record the exact data snapshot, timestamps, strategy version, assumptions, and rejection or approval reasons. A later stop adjustment should be a new, auditable proposal event, not an unlogged edit.
+5. Orchestration and execution flow
+Exchange/broker-approved market data
+                 ↓
+      Normalise, timestamp, validate
+                 ↓
+   Shared market snapshot + event flags
+                 ↓
+      Independent strategy agents
+                 ↓
+   Standardised proposals and evidence
+                 ↓
+ Deterministic risk and compliance checks
+                 ↓
+  Rank, reject, or paper-execute proposal
+                 ↓
+  Monitor position and proposal changes
+                 ↓
+   Audit log, dashboard and user alerts
+The orchestrator should enforce these checks before any execution:
+1. Session and data checks: Is the exchange open? Is the data current, complete, and internally consistent? Is this a special session or holiday?
+2. Instrument checks: Is the instrument allowed? Is it suspended, illiquid, outside the permitted universe, or affected by a corporate action?
+3. Proposal checks: Are entry, stop, target, and quantity present? Is the proposal still valid? Has another agent proposed a conflicting position?
+4. Risk checks: Is the rupee loss at the stop within the user’s limit? Would the trade exceed daily loss, position, leverage, sector, or portfolio limits?
+5. Order checks: Does the order comply with broker and exchange restrictions? Has a duplicate order already been sent? Is the order price valid for the instrument?
+6. Operational checks: Is the broker session authenticated? Is the kill switch clear? Are order acknowledgements and position state reconciled?
+7. Approval checks: Is this paper trading, user-confirmed execution, or an approved production workflow?
+The orchestrator should default to reject or abstain when data is stale, an agent disagrees materially, risk limits are exceeded, or the broker state cannot be reconciled.
+Position sizing
+A simple risk budget helps keep price selection separate from quantity:
+rupee risk per share = abs(entry price − stop price)
+quantity = floor(per-trade rupee risk limit ÷ rupee risk per share)
+Then apply additional caps for available capital, liquidity, concentration, and broker/exchange limits. Include expected costs and slippage in backtests; stop orders do not guarantee execution at the stop price during gaps or fast markets.
+Dynamic stop and target changes
+“Dynamic” should mean rule-driven and bounded, not repeatedly moved to fit a changing narrative.
+* Define when a stop may move, such as a volatility-based trailing rule or a new confirmed swing level.
+* Never widen a stop in a way that increases the original maximum rupee loss unless a separate risk decision explicitly allows it.
+* Recalculate the remaining risk and quantity whenever the stop changes.
+* Set a maximum number of adjustments and expire proposals after a specified time.
+* Store the old and new values, triggering market data, rule version, and reason.
+* Simulate stop gaps, partial fills, rejected modifications, and network loss.
+6. Decision factors to include
+Start with a small set of measurable factors, then add them only when you can test their effect:
+* Market state: index direction, gap from prior close, volatility, breadth, sector leadership, trend strength.
+* Instrument state: price structure, volume, volatility, liquidity, spread, opening range, VWAP, ATR, recent gaps.
+* Events: results, dividends, splits, corporate actions, macro announcements, and scheduled event risk.
+* Portfolio state: open positions, correlated exposure, concentration, capital available, losses for the day.
+* Execution quality: data delay, order acknowledgement delay, slippage, rejected or partially filled orders.
+* Strategy history: out-of-sample performance, drawdown, trade count, regime-specific results, and whether results include fees and realistic slippage.
+Do not use a single “confidence score” as a substitute for risk control. Confidence describes the agent’s view; hard limits determine whether a trade is allowed.
+7. Multiuser security and data design
+For a multiuser system, design around strict tenant boundaries from the start:
+* Keep every portfolio, broker connection, proposal, order, and audit event attached to a tenant and user.
+* Enforce tenant access in both application code and database policies; test that one user cannot retrieve another user’s records.
+* Never ask users to provide broker passwords. Use the broker’s supported OAuth or approved authorisation flow.
+* Store tokens encrypted with managed key storage; restrict access, rotate secrets, and keep them out of logs.
+* Use separate development, paper-trading, and production environments and credentials.
+* Apply role-based access, multifactor authentication, rate limits, session expiry, and account-recovery controls.
+* Provide a user-visible disconnect/revoke control and a platform-wide kill switch.
+* Keep tamper-evident audit trails for consent, data access, proposals, approvals, orders, fills, cancellations, and configuration changes.
+* Publish clear privacy notices, retention/deletion controls, incident processes, and grievance contact details.
+India’s Digital Personal Data Protection Rules, 2025 were notified with a staged commencement schedule: some rules took effect at publication, while others are scheduled for later commencement. Build consent, access control, deletion, and incident-response capabilities now, and confirm the applicable dates and duties with counsel. MeitY notification of DPDP Rules, 2025
+8. Hosting recommendation
+Prototype
+Run the agents and paper-trading simulator locally on your computer, with a small hosted dashboard only if needed. A low-cost server can host a demo API, but do not place live orders from the prototype server.
+A DigitalOcean basic droplet currently starts at $4/month, and DigitalOcean lists a Bangalore datacenter. A VPS gives you a predictable public IP, but you manage the operating system, backups, patching, and monitoring yourself. DigitalOcean Droplet pricing
+For a demo database, Supabase’s free plan currently includes a small database and pauses projects after a week of inactivity. That is appropriate for experimentation, not a dependable always-on trading system. Supabase pricing
+Production
+For a production product, choose hosting after confirming the broker’s supported deployment and exchange requirements. An Indian region can reduce application latency for local users, but latency alone does not establish that the setup is compliant or suitable for order routing.
+A sensible target architecture is:
+* Web application and API behind an authenticated gateway.
+* Separate market-data ingestion and strategy workers.
+* Durable queue for proposals and order events.
+* Relational database for tenant state and audit references.
+* Encrypted secrets storage, monitoring, alerting, backups, and disaster recovery.
+* Dedicated broker adapter with idempotency keys and order/position reconciliation.
+* Separate paper and production environments with production access tightly restricted.
+Do not start with Kubernetes or a large microservice estate. Begin with a modular application and separate worker processes; split services when scale, reliability, or compliance needs justify it.
+9. Prototype plan under ₹5,000
+A realistic prototype should prove the architecture with simulated fills, not claim to prove profitability.
+Item
+	Prototype approach
+	Indicative cost
+	Compute
+	Local computer; optional small VPS for demo
+	₹0–₹700/month
+	Database
+	Local PostgreSQL or free-tier hosted database
+	₹0
+	Market data
+	Historical/manual data for offline testing; use only data you are permitted to use
+	₹0–₹1,000
+	Broker connection
+	None for first version; paper simulator
+	₹0
+	Domain
+	Optional
+	roughly ₹800–₹1,500/year
+	Alerts
+	Email or app dashboard; no paid SMS initially
+	₹0
+	Contingency
+	Hosting, backups, small API or conversion charges
+	₹1,000–₹2,000
+	Suggested cap: spend at most ₹1,000–₹2,000 to build the first local paper-trading version, and keep the remaining amount for a demo server or permitted data access. Exact hosting and data costs depend on usage and current provider pricing.
+If you already have a Zerodha account, its current pricing page lists a free personal API tier for order and portfolio functions, but it does not include real-time or historical market data. The paid Connect tier is listed at ₹500/month and includes WebSocket real-time data and historical candles. Confirm that the plan and intended usage fit your setup; do not treat an API subscription as a substitute for exchange or broker approval. Zerodha Kite API pricing
+Prototype milestones
+1. Weeks 1–2: Define scope and data model. Choose one market segment and a small instrument universe. Define proposal schema, trading calendar, risk limits, and what counts as stale data.
+2. Weeks 3–4: Build ingestion and simulation. Load historical or permitted data, normalise it, and record source and timestamps. Implement paper fills with fees and slippage assumptions.
+3. Weeks 5–6: Add agents and orchestrator. Start with trend, mean-reversion, and event/risk agents. Add conflict handling, deterministic risk gates, and audit records.
+4. Weeks 7–8: Replay and review. Run walk-forward and out-of-sample replays, include bad data and outage scenarios, and compare results against a simple baseline.
+5. After that: consider broker sandbox or read-only integration only after you have confirmed the broker’s current procedures. Keep live execution out of scope until compliance, exchange, and operational requirements are addressed.
+10. Production cost estimates
+These are planning ranges, not vendor quotations. They exclude customer acquisition and may change significantly depending on the market-data licence, broker arrangement, service level, and regulatory route.
+Cost area
+	Early paid pilot, monthly
+	Scaled production, monthly
+	Cloud compute, database, backups, monitoring
+	₹20,000–₹80,000
+	₹1,00,000–₹5,00,000+
+	Licensed real-time and historical data
+	Quote-dependent; budget ₹25,000–₹2,00,000+
+	₹1,00,000–₹10,00,000+
+	Security, logging, communications, support tools
+	₹10,000–₹50,000
+	₹50,000–₹3,00,000+
+	Engineering and operations staff
+	₹3,00,000–₹10,00,000+
+	₹10,00,000–₹50,00,000+
+	Legal, compliance, audits
+	Allow separate professional budget
+	Depends on product and regulatory structure
+	Indicative total: roughly ₹4–₹13 lakh/month for a lean paid pilot with staff, before any major data or regulatory costs; a scaled product can cost materially more. The data feed, broker/vendor requirements, and compliance route need written quotations and advice before a production budget is credible.
+Possible one-time or annual costs include company setup, legal opinions, security testing, exchange or broker onboarding, audits, data-feed setup, and any applicable registration or empanelment work. Those are too dependent on the exact business model to estimate responsibly without the broker and counsel.
+11. Revenue options
+Potential revenue models to evaluate with counsel:
+* Subscription for software and analytics: charge for workflow, dashboards, paper trading, alerts, and research tools, while carefully reviewing whether the content becomes regulated research or advice.
+* Broker partnership or integration: possible only under broker and exchange arrangements, with full charge disclosures and conflict controls. SEBI’s framework allows broker/algo-provider commercial arrangements but requires disclosure of charges. SEBI circular
+* B2B analytics or infrastructure: sell monitoring, audit, backtesting, or risk tooling to brokers and registered market participants.
+* Education and simulation: paid courses, strategy research tools, or paper-trading competitions, with clear boundaries around personalised recommendations.
+* Enterprise licensing: license the orchestration and control plane to a broker or appropriately registered/empanelled provider.
+Avoid planning revenue around promises of returns, undisclosed performance claims, selling customer trading data, or sharing broker referrals without clear disclosure and approval.
+12. Practical recommendation
+The safest and most useful first release is a single-user, paper-trading research system with:
+* Three independent strategy agents.
+* A common market snapshot and proposal schema.
+* A deterministic orchestrator with strict risk gates.
+* Simulated entries, fills, stop changes, and exits.
+* Replayable audit logs and a dashboard showing evidence and rejection reasons.
+* No customer-facing trade recommendations and no live order execution.
+Once that works, validate data rights and performance, then take the architecture and user journey to a broker and Indian securities-law counsel. A multiuser product that produces personalised orders or executes them is a different product from a personal paper-trading prototype, with materially different approval, compliance, security, and cost requirements.
+Access the github repository shared, read through the code , understand it taking some time. Give me the missing part of this application by comparing the detailed draft that you have proposed in previous chat result. I want you to give whats good in this application and whats bad and what needs to be implemented
+Worked for 2m 4s
+Code review: Pulse_OptimusPrime
+I read the shared repository’s main branch, focusing on its strategy and worker framework, market data sources, orchestration, order execution, server routes, persistence, and Firestore rules. I did not modify the repository or run tests.
+Overall assessment
+There is a lot of real trading-system work here, but the current implementation is closer to a sophisticated single-operator trading cockpit than a secure multiuser trading platform.
+The strongest parts are the modular strategy and risk logic, multiple market data adapters, paper-first execution controls, trading-session scheduler, and extensive analysis tooling. The biggest gaps are backend API access control, separation of user accounts and broker credentials, a single unambiguous route from proposal to execution, and verification that the data and backtests are suitable for live decisions.
+Do not expose this server publicly or enable live execution until those gaps are resolved.
+What’s good
+1. There are useful seams for extension
+The code has registries and interfaces for data sources, gates, worker agents, and portfolio strategies. For example, the master agent can run market workers concurrently and then apply a pluggable decision strategy. That is a solid foundation for adding or replacing analytical components without rewriting the whole application. Registries, MasterTradingAgent, Worker agent
+The current “agents” are mostly market-specific workers—for example, NIFTY or BANKNIFTY—not separate specialists for trend, news, liquidity, or portfolio risk. Still, the interfaces are a useful starting point for that design.
+2. Risk logic is treated as a first-class concern
+The code includes entry gates, exposure and overlap checks, risk sizing, daily loss limits, consecutive-loss controls, market-session windows, and a kill switch. A paper-first default and separate confirmation flags for live broker dispatch are good safeguards at the application-logic level. Five-gate engine, Risk budget gate, Execution engine
+There is also a portfolio arbiter that rejects overlapping exposures and can limit concurrent trades by sector. Master arbiter
+3. The repository explores the right market-analysis inputs
+The implementation covers technical indicators, breadth, volatility, option-chain open interest, option pricing and Greeks, event guards, regime classification, dynamic exit planning, and position sizing. It also includes market recording, option-chain replay, walk-forward benchmarking, and model diagnostics. Dynamic exit planner, Position sizing, Market recorder
+That is a broad research surface. It needs validation and simplification before it should be trusted to select or execute real orders.
+4. It has useful operational building blocks
+There is an IST scheduler, WebSocket feed handling, stale-feed protection, token lifecycle management, paper-order tracking, execution audit reporting, and graceful server shutdown logic. The scheduler includes pre-market, scanning, auto-flat, and end-of-day activities. Autonomous scheduler, Multi-asset orchestrator
+5. Firestore rules show meaningful security intent
+The rules use default deny, verified-user ownership checks, schema allowlists, field constraints, and restricted audit updates. These are useful controls for direct Firestore access. Firestore rules, Security specification
+The limitation is that these rules do not secure the Express API routes. That is the most important finding in this review.
+What’s bad or incomplete
+1. Critical: the backend trading routes do not show user authentication or authorization
+The server registers endpoints that can read trading state, change execution mode, submit or settle orders, modify risk settings, reset or trip the kill switch, control the scheduler, and approve tickets. I did not find authentication middleware on the Express routes I inspected. Execution routes in server.ts, V2 routes
+This is especially serious because the execution-mode route accepts request flags for non-paper operation and broker dispatch, while the order route accepts client-supplied trade parameters. The server also listens on 0.0.0.0. Server startup
+That does not prove the server is currently publicly reachable; deployment and network controls matter. But if it is reachable by untrusted users, the route design is unsafe. Firebase login in the browser and Firestore rules do not automatically protect those Express endpoints.
+Implement before any shared or public deployment:
+* Validate Firebase ID tokens or another trusted identity token on every protected backend route.
+* Enforce authorization in the backend, including operator-only controls and user ownership.
+* Require authenticated, user-scoped access to broker connections, orders, portfolios, tickets, and audit records.
+* Treat every request body as untrusted. Do not let the client choose whether risk checks can be bypassed.
+* Add rate limits, request validation, CSRF protections where relevant, security headers, and an explicit public/private route policy.
+2. Critical: the running backend appears to use shared, process-wide trading state
+The server creates a single orchestrator, execution engine, feed, scheduler, and token lifecycle manager during startup. Broker-token operations update that shared orchestrator. That is appropriate for a single-user prototype, but it is not tenant isolation. Server initialization, Upstox routes
+For a multiuser product, one user’s broker token, risk settings, open positions, and order state must not be reused for another user. Each user needs a separately authorised broker connection and isolated account state; the system must never depend on one global UPSTOX_ACCESS_TOKEN for customer execution.
+Implement: a tenant-aware domain model, per-user broker connection records, encrypted credential storage, broker OAuth linking, separate portfolio state, and authorization checks on every query and command.
+3. The order route can create a proposal from defaults and user-supplied values
+The execution endpoint fills in default spot, VIX, strike, price, spread, and risk values when fields are missing. It also accepts trade inputs from the request and includes a test-only playbook bypass flag. The engine has safeguards, but the route does not establish that the request came from an approved, validated agent proposal tied to a known market-data snapshot. Execution order route
+The draft architecture called for a strict proposal object, followed by deterministic validation and only then execution. That end-to-end contract is not clearly enforced here.
+Implement: require a persisted proposal ID, server-side market snapshot ID, strategy version, expiry time, and validation result. The order service should load the proposal, recompute risk, check current market and broker state, and then transition it through an auditable lifecycle. Remove test bypasses from production builds.
+4. There are multiple overlapping analysis and execution paths
+The repository contains a plugin-based master/worker pipeline, a multi-asset orchestrator, a two-specialist ML system, and a separate Upstox execution engine. This gives the project room to experiment, but it also creates ambiguity about which engine owns decisions, state, and order dispatch. Bootstrap, Multi-asset orchestrator, Autonomous daemon, Execution engine
+The draft had a single flow: independent agents publish proposals; an orchestrator applies risk and policy checks; one execution service handles the resulting order. The code should make that canonical path explicit.
+Implement: document and select one production decision path. Have older or parallel engines run in shadow mode until their results are compared. Ensure only one service can dispatch broker orders.
+5. Dynamic exits exist, but the live order path may use different exit logic
+The newer dynamic exit planner uses market and option metrics, while another execution gate defines fixed percentage stop and target defaults. The execution endpoint also accepts stop and target distances from the request. Dynamic exit planner, Execution risk gate, Execution engine
+I could not verify from the inspected flow that every live order uses the same validated exit plan that the strategy pipeline produced.
+Implement: use one versioned OrderProposal contract for entry, initial stop, target, sizing, expiry, and allowed adjustment rules. Revalidate any stop update, never silently widen allowed risk, and persist every change with its trigger and reason.
+6. Data fallback is useful for demos but dangerous if it reaches decision-making as “live”
+The resolver cascades through sources, and the bootstrap includes Yahoo Finance, Upstox, NSE public data, and calibrated fallback sources. The calibrated source can generate synthetic bars and option-chain data; its LIVE scenario deliberately creates a bullish fallback when upstream feeds are unavailable. Market data resolver, Bootstrap, Calibrated fallback source
+Simulation data is valuable for demos and tests, but it must never be accepted for live proposals or order sizing. The resolver preserves some live-source flags, which is helpful, but the architecture should make it impossible to confuse simulated, stale, delayed, and live data.
+Implement: require source type, exchange timestamp, receipt timestamp, age limit, completeness, and licensing metadata on every snapshot. Hard-stop live decisioning if any required field is stale, synthetic, incomplete, or from an unapproved source.
+7. The tests and security claims need stronger proof
+There is a file called firestore.rules.test.ts, but it contains a list of attack cases rather than executing them against the Firebase emulator. The repository’s package.json does not define a test script. Also, security_spec.md says execution audits are strictly append-only, while the deployed rules allow a constrained update for an open audit transitioning to a terminal state. Security test matrix, Security specification, Firestore rules, Package scripts
+Implement: executable Firestore emulator tests, API authorization tests, and lifecycle tests. Align the written security specification with the actual rule behavior.
+8. Research and ML complexity outpaces evidence visible in the product
+The repository has walk-forward, replay, calibration, and ML tooling, which is a positive. But metric names and promotion gates do not by themselves prove that the system has reliable out-of-sample performance. Ensure the benchmark avoids look-ahead and leakage, uses realistic market-data timestamps, includes brokerage and slippage, compares against simple baselines, and reports by strategy and regime.
+For live-risk decisions, make each recommendation explainable from preserved data and a specific strategy version. Gemini or another language model can summarize or classify context, but deterministic code should determine prices, size, policy checks, and order submission.
+What needs to be implemented, in order
+P0 — before exposing the app beyond a trusted local environment
+1. Add backend authentication and authorization to every trading and administration endpoint.
+2. Remove test bypasses and client-controlled execution shortcuts from production.
+3. Replace the global user token and shared account state with user-scoped broker connections and trading state.
+4. Make live order dispatch impossible unless a server-side approved proposal passes risk and session checks.
+5. Add an environment-level production lock so configuration mistakes cannot enable real broker orders.
+P1 — to match the proposed prototype architecture
+1. Define a versioned OrderProposal schema with entry, target, stop, size, rationale, source snapshot, agent ID, strategy version, expiry, and invalidation conditions.
+2. Separate analysis workers by responsibility—such as trend, mean reversion, event/news, market quality, and portfolio risk—in addition to market-specific workers.
+3. Have agents submit proposals through a shared interface or durable queue; have the orchestrator validate and rank them.
+4. Create explicit paper-trading lifecycle states: proposed, rejected, approved, submitted, partially filled, filled, modified, cancelled, and closed.
+5. Separate historical replay, synthetic simulation, delayed market data, live market data, and live order execution in code and UI.
+6. Record all proposal, risk decision, order, broker acknowledgement, fill, stop update, and rejection events in an immutable or append-only audit model.
+P2 — before a production multiuser launch
+1. Build tenant isolation for user profiles, preferences, broker accounts, portfolios, models, proposals, and audits.
+2. Use a secrets manager or equivalent encrypted key storage for broker credentials and data-provider secrets.
+3. Add monitoring for feed health, stale data, execution latency, rejected orders, stop failures, reconciliation mismatches, and service outages.
+4. Add recovery procedures for restart, network interruption, partial fills, broker timeouts, duplicate submissions, and open positions after a crash.
+5. Get broker and Indian securities-law counsel to review the actual user journey and service model. A paid multiuser recommendation or order-execution product needs a regulatory review before launch.
+Practical fit to the earlier plan
+Earlier draft requirement
+	Current repository
+	Multi-agent and loosely coupled analysis
+	Partial: modular workers and gates exist; most workers are asset-oriented, not independent analytical specialists
+	Orchestrator validates agent proposals
+	Partial: arbiters, gates, and risk logic exist; a single proposal-to-order contract is not clearly enforced across paths
+	Dynamic entries, targets, stops, and adjustments
+	Partial: dynamic exit planning and trailing logic exist; execution paths also contain fixed defaults and client-supplied values
+	Multiuser account isolation
+	Missing at backend level: Firestore has owner-scoped rules, but inspected Express routes and singleton trading state are not tenant-scoped
+	Paper prototype under ₹5,000
+	Good fit if run locally and paper-only: code has simulation and paper controls; real-time feeds and paid production services remain separate costs
+	Production readiness
+	Not ready: first address API access control, user isolation, order-path integrity, and market-data safeguards
+	Bottom line
+Keep the existing strategy, market-data, orchestration, and risk work. The highest-value next step is not adding more models or agents; it is making the backend safe and defining one auditable path from market snapshot to proposal to simulated or broker order.
+The current system can be a strong foundation for a single-user, local paper-trading prototype. It is not yet safe to treat as a public multiuser application or a production live-trading service.

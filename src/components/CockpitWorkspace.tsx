@@ -88,8 +88,15 @@ export const CockpitWorkspace: React.FC<CockpitWorkspaceProps> = ({
           </p>
         </div>
         <div className="text-xs font-mono-num text-slate-400">
-          Feed: {wsFeed.mode === 'LIVE_UPSTOX_V3' ? 'Upstox V3 Live WS' : 'AstraQ Paper TickBook'} · Open Managed Legs:{' '}
-          {autonomous?.activeOpenManagedLegs ?? 0}
+          Feed:{' '}
+          {wsFeed.marketClosedPaused
+            ? 'Market Closed · Upstox Paused'
+            : wsFeed.mode === 'LIVE_UPSTOX_V3'
+            ? 'Upstox V3 Live WS'
+            : wsFeed.mode === 'LIVE_UPSTOX_REST'
+            ? 'Upstox Live Stream'
+            : 'Awaiting Daily Token'}{' '}
+          · Open Managed Legs: {autonomous?.activeOpenManagedLegs ?? 0}
         </div>
       </div>
 

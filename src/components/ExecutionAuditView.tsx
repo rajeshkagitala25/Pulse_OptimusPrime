@@ -18,6 +18,7 @@ import type {
 } from '../lib/hybridBrainTypes.ts';
 import type { ForensicSlCalibrationResult } from '../lib/positionSizing.ts';
 import type { WebSocketFeedStatus } from '../lib/upstoxWebsocketFeed.ts';
+import { formatIsoToIstHHMMSS } from '../core/sessionClock.ts';
 
 interface ExecutionAuditViewProps {
   mode: ExecutionMode;
@@ -408,7 +409,7 @@ export const ExecutionAuditView: React.FC<ExecutionAuditViewProps> = ({
               <tr className="border-b border-slate-800 text-slate-400">
                 <th className="py-2.5 px-4 font-medium">Contract & Regime</th>
                 <th className="py-2.5 px-3 font-medium">Order / SL ID</th>
-                <th className="py-2.5 px-3 font-medium text-right">Signal / Fill</th>
+                <th className="py-2.5 px-3 font-medium text-right">Entry / Exit · SL / Target</th>
                 <th className="py-2.5 px-3 font-medium text-right">Slippage</th>
                 <th className="py-2.5 px-3 font-medium text-right">F&O Charges</th>
                 <th className="py-2.5 px-3 font-medium text-right">Net INR P&L</th>
@@ -416,15 +417,24 @@ export const ExecutionAuditView: React.FC<ExecutionAuditViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
-              {filteredAudits.map((a) => (
+              {filteredAudits.map((a) => {
+                const startIst = a.startTimeIst || formatIsoToIstHHMMSS(a.timestamp) || '—';
+                const endIst =
+                  a.status === 'OPEN'
+                    ? 'Open'
+                    : a.endTimeIst ?? (a.exitTimestamp ? formatIsoToIstHHMMSS(a.exitTimestamp) : '—');
+                return (
                 <tr key={a.auditId} className="hover:bg-slate-800/30">
                   <td className="py-3 px-4">
                     <div className="font-medium text-slate-100">
                       {a.symbol} {a.strike} {a.optionType}
                       {a.shortLegStrike ? ` / -${a.shortLegStrike}${a.optionType}` : ''}
                     </div>
+                    <div className="text-slate-400 font-mono-num mt-0.5">
+                      {a.dateIst} · {startIst} → {endIst} IST
+                    </div>
                     <div className="text-slate-500 mt-0.5">
-                      {a.dateIst} · {a.mode} · {a.marketRegime} · {a.lots}L ({a.quantity} qty)
+                      {a.mode} · {a.marketRegime} · {a.lots}L ({a.quantity} qty)
                     </div>
                   </td>
                   <td className="py-3 px-3 font-mono-num">
@@ -435,10 +445,12 @@ export const ExecutionAuditView: React.FC<ExecutionAuditViewProps> = ({
                   </td>
                   <td className="py-3 px-3 text-right font-mono-num">
                     <div className="text-slate-200">
-                      ₹{a.signalPrice.toFixed(2)} → ₹{a.fillPrice.toFixed(2)}
+                      Entry ₹{a.fillPrice.toFixed(2)}
+                      {a.exitPrice !== null ? ` → Exit ₹${a.exitPrice.toFixed(2)}` : ' (Open)'}
                     </div>
-                    <div className="text-slate-500 text-[11px]">
-                      {a.exitPrice !== null ? `Exit ₹${a.exitPrice.toFixed(2)}` : 'Auto-trailing SL active'}
+                    <div className="text-slate-400 text-[11px]">
+                      SL {typeof a.stopLossPrice === 'number' ? `₹${a.stopLossPrice.toFixed(2)}` : '—'} · T{' '}
+                      {typeof a.targetPrice === 'number' ? `₹${a.targetPrice.toFixed(2)}` : '—'}
                     </div>
                   </td>
                   <td
@@ -481,7 +493,8 @@ export const ExecutionAuditView: React.FC<ExecutionAuditViewProps> = ({
                     </span>
                   </td>
                 </tr>
-              ))}
+              );
+              })}
             </tbody>
           </table>
         </div>

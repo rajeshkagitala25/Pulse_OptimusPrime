@@ -15,12 +15,21 @@
  *  4. Any HTTP/WS 401 triggers the 401 Unauthorized Watchdog immediately.
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import WebSocket from 'ws';
+import {
+  getIstDateString,
+  getUpstoxFeedPauseState,
+  isUpstoxFeedWindowOpen,
+} from '../core/sessionClock.ts';
 import {
   decodeFeedResponse,
   feedResponseToNormalizedTicks,
   UpstoxVttDeltaTracker,
 } from '../feeds/upstoxV3Proto.ts';
+
+const PREV_CLOSE_CACHE_FILE = path.resolve(process.cwd(), '.data', 'prev-close-cache.json');
 
 export interface CoreUpstoxInstrumentDef {
   symbol: string;
@@ -73,10 +82,14 @@ export interface TickBookEntry {
   volume: number;
   oi: number;
   updatedAtMs: number;
-  liveSource?: 'LIVE_WS' | 'LIVE_REST' | 'SIMULATED';
+  liveSource?: 'LIVE_WS' | 'LIVE_REST' | 'LAST_CLOSE_PG';
 }
 
-export type LiveFeedMode = 'LIVE_UPSTOX_V3' | 'LIVE_UPSTOX_REST' | 'SIMULATED_TICKBOOK';
+export type LiveFeedMode =
+  | 'LIVE_UPSTOX_V3'
+  | 'LIVE_UPSTOX_REST'
+  | 'MARKET_CLOSED_PAUSED'
+  | 'AWAITING_TOKEN';
 
 export interface WebSocketFeedStatus {
   mode: LiveFeedMode;
@@ -89,7 +102,15 @@ export interface WebSocketFeedStatus {
   liveTickCount: number;
   reconnectAttempts: number;
   staleBlocked: boolean;
-  watchdogStatus: 'HEALTHY' | 'FALLBACK_REST_LIVE' | 'STALE_BLOCKED' | 'SIMULATED';
+  marketClosedPaused: boolean;
+  pauseReason: string | null;
+  nextResumeIstLabel: string | null;
+  watchdogStatus:
+    | 'HEALTHY'
+    | 'FALLBACK_REST_LIVE'
+    | 'MARKET_CLOSED_PAUSED'
+    | 'STALE_BLOCKED'
+    | 'AWAITING_TOKEN';
   lastTickAgeMs: number;
   watchdogThresholdMs: number;
   uptimePct: number;
@@ -127,17 +148,21 @@ export class UpstoxWebsocketFeed {
   );
   private readonly listeners = new Set<(tick: TickBookEntry) => void>();
   private readonly vttTracker = new UpstoxVttDeltaTracker();
+  /** Session-sticky previous-day close cache so post-15:30 REST ohlc.close === ltp never wipes true dayChangePct */
+  private readonly knownPrevCloseByKey = new Map<string, number>();
+  private prevCloseCacheDateIst = getIstDateString();
+  private prevCloseSaveTimer: NodeJS.Timeout | null = null;
 
   private ws: WebSocket | null = null;
   private accessToken: string | null = null;
   private connected = false;
-  private mode: LiveFeedMode = 'SIMULATED_TICKBOOK';
+  private mode: LiveFeedMode = isUpstoxFeedWindowOpen() ? 'AWAITING_TOKEN' : 'MARKET_CLOSED_PAUSED';
   private authorizedHost: string | null = null;
   private tickCount = 0;
   private liveTickCount = 0;
   private reconnectAttempts = 0;
   private wsForbiddenCount = 0;
-  private lastTickMs = Date.now();
+  private lastTickMs = 0;
   private lastWsFrameMs = 0;
   private lastError: string | null = null;
   private transportNotice: string | null = null;
@@ -157,8 +182,128 @@ export class UpstoxWebsocketFeed {
     this.onUnauthorized401 = options?.onUnauthorized401;
     this.connected = false;
     this.lastTickMs = 0;
-    this.transportNotice = 'Awaiting active Upstox daily access token for live market stream';
+    const pauseState = getUpstoxFeedPauseState();
+    this.transportNotice = pauseState.open
+      ? 'Awaiting active Upstox daily access token for live market stream'
+      : pauseState.reason;
+    this.loadPrevCloseCacheFromDisk();
     this.startWatchdog();
+  }
+
+  private loadPrevCloseCacheFromDisk(): void {
+    try {
+      if (!fs.existsSync(PREV_CLOSE_CACHE_FILE)) return;
+      const parsed = JSON.parse(fs.readFileSync(PREV_CLOSE_CACHE_FILE, 'utf8')) as {
+        dateIst?: string;
+        prices?: Record<string, number>;
+      };
+      if (parsed?.dateIst === getIstDateString() && parsed.prices && typeof parsed.prices === 'object') {
+        this.prevCloseCacheDateIst = parsed.dateIst;
+        for (const [k, v] of Object.entries(parsed.prices)) {
+          if (Number.isFinite(v) && v > 0) {
+            this.knownPrevCloseByKey.set(k, v);
+          }
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private schedulePersistPrevCloseCache(): void {
+    if (this.prevCloseSaveTimer) return;
+    this.prevCloseSaveTimer = setTimeout(() => {
+      this.prevCloseSaveTimer = null;
+      try {
+        const dir = path.dirname(PREV_CLOSE_CACHE_FILE);
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+        const prices: Record<string, number> = {};
+        for (const [k, v] of this.knownPrevCloseByKey.entries()) {
+          prices[k] = v;
+        }
+        const tmp = `${PREV_CLOSE_CACHE_FILE}.tmp`;
+        fs.writeFileSync(
+          tmp,
+          JSON.stringify({ dateIst: this.prevCloseCacheDateIst, prices }),
+          { encoding: 'utf8', mode: 0o600 }
+        );
+        fs.renameSync(tmp, PREV_CLOSE_CACHE_FILE);
+      } catch {
+        // Non-fatal
+      }
+    }, 2_000);
+    this.prevCloseSaveTimer.unref();
+  }
+
+  /**
+   * Resolves true previous-day close safely without letting post-market REST quotes
+   * (where Upstox sets ohlc.close === last_price after 15:30 IST) reset dayChangePct to 0.00%.
+   */
+  resolveStickyPrevClose(args: {
+    canonicalKey: string;
+    ltp: number;
+    candidatePrevClose?: number;
+    netChange?: number;
+    source: 'LIVE_WS' | 'LIVE_REST';
+  }): number {
+    const todayIst = getIstDateString();
+    if (todayIst !== this.prevCloseCacheDateIst) {
+      this.prevCloseCacheDateIst = todayIst;
+      this.knownPrevCloseByKey.clear();
+    }
+
+    const existingTick = this.tickBook.get(args.canonicalKey);
+    const cached = this.knownPrevCloseByKey.get(args.canonicalKey);
+    const ltp = args.ltp;
+
+    // 1. If Upstox explicitly supplies a non-zero net_change, derive exact previous close = ltp - net_change
+    if (
+      typeof args.netChange === 'number' &&
+      Number.isFinite(args.netChange) &&
+      Math.abs(args.netChange) >= 0.005
+    ) {
+      const derived = round2(ltp - args.netChange);
+      if (derived > 0) {
+        if (cached !== derived) {
+          this.knownPrevCloseByKey.set(args.canonicalKey, derived);
+          this.schedulePersistPrevCloseCache();
+        }
+        return derived;
+      }
+    }
+
+    const cand =
+      typeof args.candidatePrevClose === 'number' &&
+      Number.isFinite(args.candidatePrevClose) &&
+      args.candidatePrevClose > 0
+        ? round2(args.candidatePrevClose)
+        : 0;
+
+    // 2. If candidate is meaningfully different from ltp, treat as true prior-day close and cache it
+    if (cand > 0 && Math.abs(cand - ltp) >= 0.005) {
+      if (cached !== cand) {
+        this.knownPrevCloseByKey.set(args.canonicalKey, cand);
+        this.schedulePersistPrevCloseCache();
+      }
+      return cand;
+    }
+
+    // 3. Post-close guard: if candidate === ltp (Upstox sets ohlc.close = today's close after 15:30 IST),
+    //    preserve our previously cached intraday/WS prevClose so dayChangePct NEVER collapses to 0.00%!
+    if (cached && cached > 0 && Math.abs(cached - ltp) >= 0.005) {
+      return cached;
+    }
+    if (
+      existingTick?.prevClose &&
+      existingTick.prevClose > 0 &&
+      Math.abs(existingTick.prevClose - ltp) >= 0.005
+    ) {
+      this.knownPrevCloseByKey.set(args.canonicalKey, existingTick.prevClose);
+      this.schedulePersistPrevCloseCache();
+      return existingTick.prevClose;
+    }
+
+    return cand > 0 ? cand : existingTick?.prevClose ?? ltp;
   }
 
   setUnauthorized401Handler(
@@ -185,16 +330,116 @@ export class UpstoxWebsocketFeed {
     this.transportNotice = 'Upstox daily token inactive/expired — paused streaming until fresh daily token is approved';
   }
 
+  /**
+   * Cleanly disconnects WS + REST polling outside NSE market hours (15:50–08:30 IST,
+   * weekends, and NSE holidays) while keeping the stored access token ready for 08:30 IST auto-resume.
+   */
+  pauseForMarketClose(reason?: string): WebSocketFeedStatus {
+    const pauseState = getUpstoxFeedPauseState();
+    this.closeSocketOnly();
+    this.stopRestPollOnly();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.mode = 'MARKET_CLOSED_PAUSED';
+    this.connected = false;
+    this.lastError = null;
+    this.transportNotice = reason || pauseState.reason;
+    return this.getStatus();
+  }
+
+  /**
+   * Hydrates last real closing prices loaded from PostgreSQL `market_bars_5m`
+   * for read-only display during market-closed paused hours (zero dummy ticks).
+   */
+  hydrateLastRealClosingQuotes(
+    quotes: ReadonlyArray<{
+      symbol: string;
+      spotClose: number;
+      indiaVix?: number;
+      futuresLtp?: number;
+    }>
+  ): void {
+    const now = Date.now();
+    for (const q of quotes) {
+      if (!q.symbol || !Number.isFinite(q.spotClose) || q.spotClose <= 0) continue;
+      const def = SYMBOL_TO_DEF.get(q.symbol.toUpperCase());
+      if (!def) continue;
+      if (!this.tickBook.has(def.appKey)) {
+        const ltp = round2(q.spotClose);
+        this.tickBook.set(def.appKey, {
+          instrumentKey: def.appKey,
+          upstoxKey: def.upstoxKey,
+          symbol: def.symbol,
+          ltp,
+          prevClose: ltp,
+          changePct: 0,
+          bid: ltp,
+          ask: ltp,
+          spreadPct: 0,
+          volume: 0,
+          oi: 0,
+          updatedAtMs: now,
+          liveSource: 'LAST_CLOSE_PG',
+        });
+      }
+      if (q.indiaVix && Number.isFinite(q.indiaVix) && q.indiaVix > 0) {
+        const vixDef = SYMBOL_TO_DEF.get('INDIAVIX');
+        if (vixDef && !this.tickBook.has(vixDef.appKey)) {
+          const vix = round2(q.indiaVix);
+          this.tickBook.set(vixDef.appKey, {
+            instrumentKey: vixDef.appKey,
+            upstoxKey: vixDef.upstoxKey,
+            symbol: vixDef.symbol,
+            ltp: vix,
+            prevClose: vix,
+            changePct: 0,
+            bid: vix,
+            ask: vix,
+            spreadPct: 0,
+            volume: 0,
+            oi: 0,
+            updatedAtMs: now,
+            liveSource: 'LAST_CLOSE_PG',
+          });
+        }
+      }
+    }
+  }
+
   private startWatchdog(): void {
-    // 5-second stale-feed watchdog checking every 2,000ms (low overhead)
+    // 5-second stale-feed watchdog + 08:30–15:50 IST market-hours pause/resume controller
     this.watchdogTimer = setInterval(() => {
+      const pauseState = getUpstoxFeedPauseState();
+
+      // 1. Outside 08:30–15:50 IST, weekends, or NSE holidays -> force zero Upstox API/WS calls
+      if (!pauseState.open) {
+        if (this.ws || this.restPollTimer || this.mode !== 'MARKET_CLOSED_PAUSED') {
+          this.pauseForMarketClose(pauseState.reason);
+        } else {
+          this.transportNotice = pauseState.reason;
+        }
+        return;
+      }
+
+      // 2. Inside 08:30–15:50 IST on a trading day -> auto-resume cleanly if paused with a valid token
+      if (this.mode === 'MARKET_CLOSED_PAUSED') {
+        if (this.accessToken) {
+          void this.connectLiveUpstoxV3(this.accessToken);
+        } else {
+          this.mode = 'AWAITING_TOKEN';
+          this.transportNotice = 'NSE stream window open (08:30–15:50 IST) — awaiting daily Upstox token';
+        }
+        return;
+      }
+
       if (!this.accessToken || this.lastTickMs === 0) return;
       const now = Date.now();
       const ageMs = now - this.lastTickMs;
 
       if (this.mode === 'LIVE_UPSTOX_V3') {
         if (ageMs > STALE_FEED_THRESHOLD_MS) {
-          // If WS went silent (e.g. quiet period or socket stall), engage Live REST fallback seamlessly
           if (this.accessToken && !this.restPollTimer) {
             this.activateRestLiveStream('Upstox WS quiet >5s — keeping live stream fresh via Upstox REST Quotes');
           } else if (this.connected && ageMs > STALE_FEED_THRESHOLD_MS * 2) {
@@ -242,7 +487,10 @@ export class UpstoxWebsocketFeed {
     }
 
     // Keep NIFTY_FUT_ACTIVE synced cleanly with real NIFTY spot (+~50pt basis) if no dedicated futures key tick arrived
-    if (canonicalKey === 'NSE_INDEX|Nifty 50' && normalized.liveSource !== 'SIMULATED') {
+    if (
+      canonicalKey === 'NSE_INDEX|Nifty 50' &&
+      (normalized.liveSource === 'LIVE_WS' || normalized.liveSource === 'LIVE_REST')
+    ) {
       const existingFut = this.tickBook.get('NSE_FO|NIFTY_FUT_ACTIVE');
       const futLtp = round2(normalized.ltp + 52);
       this.tickBook.set('NSE_FO|NIFTY_FUT_ACTIVE', {
@@ -254,8 +502,8 @@ export class UpstoxWebsocketFeed {
         bid: round2(futLtp - 0.5),
         ask: round2(futLtp + 0.5),
         spreadPct: 0.004,
-        volume: existingFut?.volume ?? 4_820_000,
-        oi: existingFut?.oi ?? 13_450_000,
+        volume: existingFut?.volume ?? 0,
+        oi: existingFut?.oi ?? 0,
         updatedAtMs: normalized.updatedAtMs,
         liveSource: normalized.liveSource,
       });
@@ -288,38 +536,15 @@ export class UpstoxWebsocketFeed {
 
   subscribeInstruments(
     keys: readonly string[],
-    seedQuotes?: Record<string, { ltp: number; bid?: number; ask?: number }>
+    _seedQuotes?: Record<string, { ltp: number; bid?: number; ask?: number }>
   ): void {
     const wireKeys: string[] = [];
     for (const rawKey of keys) {
       if (!rawKey) continue;
       const def = this.resolveCanonicalDef(rawKey);
-      const canonicalKey = def ? def.appKey : rawKey;
       const upstoxKey = def ? def.upstoxKey : rawKey;
 
-      const seed = seedQuotes?.[rawKey];
-      if (seed && !this.tickBook.has(canonicalKey)) {
-        const half = Math.max(0.05, round2(seed.ltp * 0.002));
-        const bid = seed.bid ?? round2(Math.max(0.05, seed.ltp - half));
-        const ask = seed.ask ?? round2(seed.ltp + half);
-        this.tickBook.set(canonicalKey, {
-          instrumentKey: canonicalKey,
-          upstoxKey,
-          symbol: def?.symbol,
-          ltp: seed.ltp,
-          prevClose: seed.ltp,
-          changePct: 0,
-          bid,
-          ask,
-          spreadPct: seed.ltp > 0 ? round3(((ask - bid) / seed.ltp) * 100) : 0.3,
-          volume: 150_000,
-          oi: 1_200_000,
-          updatedAtMs: Date.now(),
-          liveSource: 'SIMULATED',
-        });
-      }
-
-      // Only send real Upstox keys (avoid synthetic placeholders like NSE_FO|NIFTY_25200CE) to Upstox WS
+      // Zero dummy/simulated ticks: only subscribe real Upstox instrument keys
       const isPlaceholderOption = /^(NSE_FO|BSE_FO)\|[A-Z]+_\d+(CE|PE)$/.test(upstoxKey);
       if (!isPlaceholderOption && !this.subscribedKeys.has(upstoxKey)) {
         this.subscribedKeys.add(upstoxKey);
@@ -451,17 +676,16 @@ export class UpstoxWebsocketFeed {
   }
 
   isFeedStale(): boolean {
-    if (this.mode === 'SIMULATED_TICKBOOK') {
-      return Date.now() - this.lastTickMs > STALE_FEED_THRESHOLD_MS;
+    if (!isUpstoxFeedWindowOpen() || this.mode === 'MARKET_CLOSED_PAUSED') {
+      return true;
     }
-    return Date.now() - this.lastTickMs > STALE_FEED_THRESHOLD_MS;
+    return this.lastTickMs === 0 || Date.now() - this.lastTickMs > STALE_FEED_THRESHOLD_MS;
   }
 
   /**
    * Authorizes and connects to Upstox Market Data Feed V3 WebSocket via:
    *   GET https://api.upstox.com/v3/feed/market-data-feed/authorize
-   * Also immediately fetches live Upstox REST quotes for all 14 core assets so real
-   * market data displays immediately (even in Paper mode or if WS is blocked with 403).
+   * Strictly paused between 15:50–08:30 IST, weekends, and NSE holidays (zero Upstox API calls).
    */
   async connectLiveUpstoxV3(accessToken: string): Promise<WebSocketFeedStatus> {
     const token = accessToken.trim();
@@ -470,6 +694,13 @@ export class UpstoxWebsocketFeed {
       return this.getStatus();
     }
     this.accessToken = token;
+
+    // Enforce 15:50–08:30 IST + Weekends + NSE Holidays pause strictly
+    const pauseState = getUpstoxFeedPauseState();
+    if (!pauseState.open) {
+      return this.pauseForMarketClose(pauseState.reason);
+    }
+
     this.mode = 'LIVE_UPSTOX_V3';
     this.lastError = null;
     this.transportNotice = null;
@@ -591,14 +822,21 @@ export class UpstoxWebsocketFeed {
           nowMs: now,
         });
         for (const t of ticks) {
-          const prevClose = t.prevClose ?? this.getTick(t.instrumentKey)?.prevClose ?? t.ltp;
+          const def = this.resolveCanonicalDef(t.instrumentKey);
+          const canonicalKey = def ? def.appKey : t.instrumentKey;
+          const prevClose = this.resolveStickyPrevClose({
+            canonicalKey,
+            ltp: t.ltp,
+            candidatePrevClose: t.prevClose,
+            source: 'LIVE_WS',
+          });
           const changePct =
             prevClose > 0 ? round2(((t.ltp - prevClose) / prevClose) * 100) : 0;
           const bid = t.bid > 0 ? t.bid : t.ltp;
           const ask = t.ask > 0 ? t.ask : t.ltp;
           const spreadPct = t.ltp > 0 ? round3((Math.max(0, ask - bid) / t.ltp) * 100) : 0;
           this.upsertTick({
-            instrumentKey: t.instrumentKey,
+            instrumentKey: canonicalKey,
             ltp: round2(t.ltp),
             prevClose: round2(prevClose),
             changePct,
@@ -692,6 +930,10 @@ export class UpstoxWebsocketFeed {
    */
   private activateRestLiveStream(notice: string): void {
     if (!this.accessToken) return;
+    if (!isUpstoxFeedWindowOpen()) {
+      this.pauseForMarketClose();
+      return;
+    }
     this.mode = 'LIVE_UPSTOX_REST';
     this.transportNotice = notice;
     this.lastError = null;
@@ -699,6 +941,10 @@ export class UpstoxWebsocketFeed {
     if (!this.restPollTimer) {
       void this.pollUpstoxRestQuotesOnce(this.accessToken);
       this.restPollTimer = setInterval(() => {
+        if (!isUpstoxFeedWindowOpen()) {
+          this.pauseForMarketClose();
+          return;
+        }
         if (this.accessToken && this.mode === 'LIVE_UPSTOX_REST') {
           void this.pollUpstoxRestQuotesOnce(this.accessToken);
         }
@@ -715,6 +961,10 @@ export class UpstoxWebsocketFeed {
   }
 
   private async pollUpstoxRestQuotesOnce(token: string): Promise<boolean> {
+    if (!isUpstoxFeedWindowOpen()) {
+      this.pauseForMarketClose();
+      return false;
+    }
     if (this.restPollInFlight) return true;
     this.restPollInFlight = true;
     try {
@@ -773,6 +1023,7 @@ export class UpstoxWebsocketFeed {
             instrument_token?: string;
             symbol?: string;
             last_price?: number;
+            net_change?: number;
             volume?: number;
             oi?: number;
             ohlc?: { open?: number; high?: number; low?: number; close?: number };
@@ -805,11 +1056,16 @@ export class UpstoxWebsocketFeed {
 
         const canonicalKey = def ? def.appKey : keyCandidate;
         const prevCloseRaw = Number(q?.ohlc?.close ?? 0);
+        const netChangeRaw =
+          q?.net_change !== undefined && q?.net_change !== null ? Number(q.net_change) : undefined;
         const existing = this.tickBook.get(canonicalKey);
-        const prevClose =
-          Number.isFinite(prevCloseRaw) && prevCloseRaw > 0
-            ? prevCloseRaw
-            : existing?.prevClose ?? ltp;
+        const prevClose = this.resolveStickyPrevClose({
+          canonicalKey,
+          ltp,
+          candidatePrevClose: Number.isFinite(prevCloseRaw) && prevCloseRaw > 0 ? prevCloseRaw : undefined,
+          netChange: netChangeRaw,
+          source: 'LIVE_REST',
+        });
         const changePct = prevClose > 0 ? round2(((ltp - prevClose) / prevClose) * 100) : 0;
 
         const topBid = Number(q?.depth?.buy?.[0]?.price ?? 0);
@@ -853,12 +1109,20 @@ export class UpstoxWebsocketFeed {
   }
 
   private scheduleReconnect(): void {
+    if (!isUpstoxFeedWindowOpen()) {
+      this.pauseForMarketClose();
+      return;
+    }
     if (this.reconnectTimer || this.mode !== 'LIVE_UPSTOX_V3' || !this.accessToken) return;
     if (this.wsForbiddenCount >= 2) return;
     this.reconnectAttempts += 1;
     const delayMs = Math.min(30_000, 1_000 * 2 ** Math.min(this.reconnectAttempts, 5));
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
+      if (!isUpstoxFeedWindowOpen()) {
+        this.pauseForMarketClose();
+        return;
+      }
       if (this.accessToken && this.mode === 'LIVE_UPSTOX_V3') {
         void this.connectLiveUpstoxV3(this.accessToken);
       }
@@ -878,31 +1142,25 @@ export class UpstoxWebsocketFeed {
     }
   }
 
+  /**
+   * Deprecated simulated mode removed per zero-dummy-data architecture.
+   * Cleanly pauses live polling without injecting any fabricated ticks.
+   */
   switchToSimulated(): WebSocketFeedStatus {
-    this.closeSocketOnly();
-    this.stopRestPollOnly();
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    this.mode = 'SIMULATED_TICKBOOK';
-    this.connected = true;
-    this.lastTickMs = Date.now();
-    this.lastError = null;
-    this.transportNotice = null;
-    return this.getStatus();
+    return this.pauseForMarketClose(
+      'Simulated feed disabled — live real-stream data only (08:30–15:50 IST)'
+    );
   }
 
-  /**
-   * Simulates a 6-second feed stall in PAPER mode so operators can verify the
-   * 5-second stale-feed watchdog blocks new entries immediately.
-   */
   simulateStaleFeedForTest(staleSeconds = 6): void {
     this.lastTickMs = Date.now() - staleSeconds * 1000;
   }
 
   getStatus(): WebSocketFeedStatus {
-    const ageMs = this.lastTickMs > 0 ? Math.max(0, Date.now() - this.lastTickMs) : STALE_FEED_THRESHOLD_MS + 1;
+    const pauseState = getUpstoxFeedPauseState();
+    const marketClosedPaused = !pauseState.open || this.mode === 'MARKET_CLOSED_PAUSED';
+    const ageMs =
+      this.lastTickMs > 0 ? Math.max(0, Date.now() - this.lastTickMs) : STALE_FEED_THRESHOLD_MS + 1;
     const totalMs = Math.max(1, Date.now() - this.startedAtMs);
     const currentDown = this.disconnectedSinceMs ? Date.now() - this.disconnectedSinceMs : 0;
     const uptimePct = Number(
@@ -912,20 +1170,25 @@ export class UpstoxWebsocketFeed {
     const liveInstrumentsCount = this.getAllTicks().filter(
       (t) => t.liveSource === 'LIVE_WS' || t.liveSource === 'LIVE_REST'
     ).length;
-    const staleBlocked = this.lastTickMs === 0 || ageMs > STALE_FEED_THRESHOLD_MS;
+    const staleBlocked =
+      marketClosedPaused || this.lastTickMs === 0 || ageMs > STALE_FEED_THRESHOLD_MS;
 
-    const watchdogStatus: WebSocketFeedStatus['watchdogStatus'] = staleBlocked
+    const watchdogStatus: WebSocketFeedStatus['watchdogStatus'] = marketClosedPaused
+      ? 'MARKET_CLOSED_PAUSED'
+      : !this.accessToken
+      ? 'AWAITING_TOKEN'
+      : staleBlocked
       ? 'STALE_BLOCKED'
       : this.mode === 'LIVE_UPSTOX_V3'
       ? 'HEALTHY'
       : this.mode === 'LIVE_UPSTOX_REST'
       ? 'FALLBACK_REST_LIVE'
-      : 'SIMULATED';
+      : 'AWAITING_TOKEN';
 
     return {
-      mode: this.mode,
-      connected: this.connected && !staleBlocked,
-      liveDataActive: liveInstrumentsCount > 0 && !staleBlocked,
+      mode: marketClosedPaused ? 'MARKET_CLOSED_PAUSED' : this.mode,
+      connected: !marketClosedPaused && this.connected && !staleBlocked,
+      liveDataActive: !marketClosedPaused && liveInstrumentsCount > 0 && !staleBlocked,
       liveInstrumentsCount,
       authorizedUrlHost: this.authorizedHost,
       subscribedKeys: Array.from(this.subscribedKeys),
@@ -933,12 +1196,15 @@ export class UpstoxWebsocketFeed {
       liveTickCount: this.liveTickCount,
       reconnectAttempts: this.reconnectAttempts,
       staleBlocked,
+      marketClosedPaused,
+      pauseReason: marketClosedPaused ? pauseState.reason : null,
+      nextResumeIstLabel: marketClosedPaused ? pauseState.nextResumeIstLabel : null,
       watchdogStatus,
       lastTickAgeMs: this.lastTickMs > 0 ? ageMs : 0,
       watchdogThresholdMs: STALE_FEED_THRESHOLD_MS,
       uptimePct,
-      transportNotice: this.transportNotice,
-      lastError: this.lastError,
+      transportNotice: marketClosedPaused ? pauseState.reason : this.transportNotice,
+      lastError: marketClosedPaused ? null : this.lastError,
     };
   }
 

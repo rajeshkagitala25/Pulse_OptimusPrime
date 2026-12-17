@@ -33,9 +33,48 @@ import type {
   ShadowVetoAuditSummary,
   StrategyMode,
 } from './hybridBrainTypes.ts';
+import { formatIsoToIstHHMMSS, getIstDateString, getIstTimeHHMMSS } from '../core/sessionClock.ts';
 import { buildVerticalDebitSpreadPlan, computeDynamicPositionSize } from './positionSizing.ts';
 import type { UpstoxWebsocketFeed } from './upstoxWebsocketFeed.ts';
 import type { PersistedDailyLedgerState } from './astraqStateStore.ts';
+
+function normalizeAuditTimingAndLevels(rec: ExecutionAuditRecord): ExecutionAuditRecord {
+  const startTimeIst = rec.startTimeIst || formatIsoToIstHHMMSS(rec.timestamp) || undefined;
+  const endTimeIst =
+    rec.endTimeIst ?? (rec.exitTimestamp ? formatIsoToIstHHMMSS(rec.exitTimestamp) : null);
+
+  let stopLossPrice =
+    typeof rec.stopLossPrice === 'number' && Number.isFinite(rec.stopLossPrice)
+      ? rec.stopLossPrice
+      : typeof rec.initialStopLoss === 'number' && Number.isFinite(rec.initialStopLoss)
+      ? rec.initialStopLoss
+      : null;
+
+  // Recover trailed SL from historical notes if an older persisted record lacked stopLossPrice
+  if (stopLossPrice === null && typeof rec.notes === 'string') {
+    const trailMatches = [...rec.notes.matchAll(/(?:trailed to|locked at)\s*₹([0-9]+(?:\.[0-9]+)?)/gi)];
+    if (trailMatches.length > 0) {
+      const last = Number(trailMatches[trailMatches.length - 1][1]);
+      if (Number.isFinite(last) && last > 0) stopLossPrice = round2(last);
+    }
+  }
+
+  return {
+    ...rec,
+    startTimeIst,
+    exitTimestamp: rec.exitTimestamp ?? null,
+    endTimeIst,
+    initialStopLoss:
+      typeof rec.initialStopLoss === 'number' && Number.isFinite(rec.initialStopLoss)
+        ? rec.initialStopLoss
+        : stopLossPrice,
+    stopLossPrice,
+    targetPrice:
+      typeof rec.targetPrice === 'number' && Number.isFinite(rec.targetPrice)
+        ? rec.targetPrice
+        : null,
+  };
+}
 
 export interface ExecutionOrderRequest {
   signalId: string;
@@ -83,6 +122,8 @@ export interface RiskSettingsConfig {
   maxConsecutiveSlippageBreaches: number;
   maxSlippageBreachPct: number;
   bootLockedToPaper: boolean;
+  /** Settings are locked read-only across all devices to protect multi-user access */
+  readOnlyLocked: boolean;
 }
 
 export interface ExecutionEngineOptions {
@@ -406,12 +447,19 @@ export class ExecutionEngine {
     }
 
     // 2. Restore execution audit ledger & idempotency lock
+    // 2. Restore today's IST audits only for active UI ledger (historical days stay in PostgreSQL for ML)
     this.audits.length = 0;
     this.idempotencyLock.clear();
     let restoredAudits = 0;
     if (Array.isArray(snapshot.audits)) {
-      for (const rec of snapshot.audits.slice(0, 200)) {
-        if (rec && typeof rec.auditId === 'string' && typeof rec.clientOrderId === 'string') {
+      for (const rawRec of snapshot.audits.slice(0, 200)) {
+        if (
+          rawRec &&
+          typeof rawRec.auditId === 'string' &&
+          typeof rawRec.clientOrderId === 'string' &&
+          rawRec.dateIst === todayIst
+        ) {
+          const rec = normalizeAuditTimingAndLevels(rawRec);
           this.audits.push(rec);
           this.idempotencyLock.set(rec.clientOrderId, rec);
           restoredAudits += 1;
@@ -448,6 +496,109 @@ export class ExecutionEngine {
     }
 
     return { restoredAudits, restoredSameDayCounters: sameDay };
+  }
+
+  /**
+   * Non-destructive Cloud Vault merge: adds any persisted cloud audits missing from local memory
+   * (or updates a locally OPEN record if cloud has a settled status) and merges same-day counters
+   * when local state booted empty after container sleep.
+   */
+  mergeCloudDailyLedger(args: {
+    dateIst?: string;
+    audits?: ExecutionAuditRecord[];
+    dailyCounters?: Partial<PersistedDailyLedgerState['dailyCounters']>;
+    todayIst: string;
+  }): { mergedAudits: number; mergedCounters: boolean } {
+    let mergedAudits = 0;
+    const existingByAuditId = new Map<string, number>();
+    this.audits.forEach((a, idx) => existingByAuditId.set(a.auditId, idx));
+
+    if (Array.isArray(args.audits)) {
+      for (const rawRec of args.audits.slice(0, 200)) {
+        if (
+          !rawRec ||
+          typeof rawRec.auditId !== 'string' ||
+          typeof rawRec.clientOrderId !== 'string' ||
+          rawRec.dateIst !== args.todayIst
+        ) {
+          continue;
+        }
+        const rec = normalizeAuditTimingAndLevels(rawRec);
+        const idx = existingByAuditId.get(rec.auditId);
+        if (idx === undefined) {
+          this.audits.push(rec);
+          this.idempotencyLock.set(rec.clientOrderId, rec);
+          existingByAuditId.set(rec.auditId, this.audits.length - 1);
+          mergedAudits += 1;
+        } else {
+          const local = this.audits[idx];
+          if (local.status === 'OPEN' && rec.status !== 'OPEN') {
+            this.audits[idx] = rec;
+            this.idempotencyLock.set(rec.clientOrderId, rec);
+            mergedAudits += 1;
+          }
+        }
+      }
+      if (mergedAudits > 0) {
+        this.audits.sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
+      }
+    }
+
+    let mergedCounters = false;
+    if (args.dateIst === args.todayIst && args.dailyCounters) {
+      const dc = args.dailyCounters;
+      if (
+        typeof dc.dailyRealizedLossInr === 'number' &&
+        Number.isFinite(dc.dailyRealizedLossInr) &&
+        dc.dailyRealizedLossInr > this.dailyRealizedLossInr
+      ) {
+        this.dailyRealizedLossInr = round2(dc.dailyRealizedLossInr);
+        mergedCounters = true;
+      }
+      if (
+        typeof dc.consecutiveFullSlCount === 'number' &&
+        Number.isInteger(dc.consecutiveFullSlCount) &&
+        dc.consecutiveFullSlCount > this.consecutiveFullSlCount
+      ) {
+        this.consecutiveFullSlCount = dc.consecutiveFullSlCount;
+        mergedCounters = true;
+      }
+      if (
+        dc.shadowVetoSummary &&
+        typeof dc.shadowVetoSummary.totalVetoes === 'number' &&
+        dc.shadowVetoSummary.totalVetoes > this.shadowVetoSummary.totalVetoes
+      ) {
+        this.shadowVetoSummary = { ...this.shadowVetoSummary, ...dc.shadowVetoSummary };
+        mergedCounters = true;
+      }
+    }
+
+    if (mergedAudits > 0 || mergedCounters) {
+      this.onStateChanged?.();
+    }
+    return { mergedAudits, mergedCounters };
+  }
+
+  private onPositionAdjustment?: (adj: {
+    auditIdRef: string;
+    triggerSource: string;
+    previousSl: number | null;
+    newSl: number | null;
+    optionLtp: number;
+    reason: string;
+  }) => void;
+
+  setPositionAdjustmentListener(
+    listener: (adj: {
+      auditIdRef: string;
+      triggerSource: string;
+      previousSl: number | null;
+      newSl: number | null;
+      optionLtp: number;
+      reason: string;
+    }) => void
+  ): void {
+    this.onPositionAdjustment = listener;
   }
 
   setUnauthorized401Handler(handler: (source: string, detail: string) => void): void {
@@ -566,6 +717,7 @@ export class ExecutionEngine {
       maxConsecutiveSlippageBreaches: this.maxConsecutiveSlippageBreaches,
       maxSlippageBreachPct: this.maxSlippageBreachPct,
       bootLockedToPaper: true,
+      readOnlyLocked: true,
     };
   }
 
@@ -802,6 +954,11 @@ export class ExecutionEngine {
       status: ExecutionAuditRecord['status'],
       notes: string
     ): ExecutionAuditRecord => {
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const nowIst = getIstTimeHHMMSS(now);
+      const plannedSl = round2(Math.max(0.5, req.signalPrice - req.stopLossPts));
+      const plannedTarget = round2(req.signalPrice + req.targetPts);
       const rec: ExecutionAuditRecord = {
         auditId: `AUD-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
         clientOrderId,
@@ -810,7 +967,10 @@ export class ExecutionEngine {
         hedgeOrderId: null,
         mode: this.executionMode,
         dateIst: req.dateIst,
-        timestamp: new Date().toISOString(),
+        timestamp: nowIso,
+        startTimeIst: nowIst,
+        exitTimestamp: nowIso,
+        endTimeIst: nowIst,
         symbol: req.symbol,
         instrumentKey: req.instrumentKey,
         direction: req.direction,
@@ -825,6 +985,9 @@ export class ExecutionEngine {
         quantity: sizing.quantity,
         signalPrice: req.signalPrice,
         fillPrice: 0,
+        initialStopLoss: plannedSl,
+        stopLossPrice: plannedSl,
+        targetPrice: plannedTarget,
         exitPrice: null,
         bidAskSpreadPct: spreadPct,
         repriceAttempts: 0,
@@ -1030,6 +1193,11 @@ export class ExecutionEngine {
     });
 
     const entryOnlyCharges = calculateIndianFnOCharges(fillPrice, fillPrice, sizing.quantity);
+    const entryNow = new Date();
+    const entryIso = entryNow.toISOString();
+    const entryTimeIst = getIstTimeHHMMSS(entryNow);
+    const initialStopLoss = round2(Math.max(0.5, fillPrice - req.stopLossPts));
+    const targetPrice = round2(fillPrice + req.targetPts);
 
     const record: ExecutionAuditRecord = {
       auditId: `AUD-${Date.now()}`,
@@ -1039,7 +1207,10 @@ export class ExecutionEngine {
       hedgeOrderId,
       mode: this.executionMode,
       dateIst: req.dateIst,
-      timestamp: new Date().toISOString(),
+      timestamp: entryIso,
+      startTimeIst: entryTimeIst,
+      exitTimestamp: null,
+      endTimeIst: null,
       symbol: req.symbol,
       instrumentKey: req.instrumentKey,
       direction: req.direction,
@@ -1054,6 +1225,9 @@ export class ExecutionEngine {
       quantity: sizing.quantity,
       signalPrice: req.signalPrice,
       fillPrice,
+      initialStopLoss,
+      stopLossPrice: initialStopLoss,
+      targetPrice,
       exitPrice: null,
       bidAskSpreadPct: spreadPct,
       repriceAttempts,
@@ -1065,7 +1239,7 @@ export class ExecutionEngine {
       status: 'OPEN',
       forensicTag: 'MONITORING',
       vixAtEntry: req.indiaVix,
-      notes: `${isLiveShadowPaper ? '[LIVE SHADOW · Paper Fill — No Upstox Broker Order Sent] ' : ''}Filled via Smart Limit-Chase (${repriceAttempts} reprices) @ ₹${fillPrice}; resting SL (${slOrderId}) armed <500ms.${spreadPlan ? ` Debit spread short leg @ ${spreadPlan.shortStrike}${req.optionType}.` : ''}`,
+      notes: `${isLiveShadowPaper ? '[LIVE SHADOW · Paper Fill — No Upstox Broker Order Sent] ' : ''}Filled @ ₹${fillPrice} (${entryTimeIst} IST) · SL ₹${initialStopLoss} · Target ₹${targetPrice}; resting SL (${slOrderId}) armed <500ms.${spreadPlan ? ` Debit spread short leg @ ${spreadPlan.shortStrike}${req.optionType}.` : ''}`,
     };
 
     this.idempotencyLock.set(clientOrderId, record);
@@ -1084,10 +1258,45 @@ export class ExecutionEngine {
   /**
    * Modifies the resting broker-side protective SL order on breakeven / profit-lock triggers.
    */
-  async modifyBrokerStopLoss(auditId: string, newTriggerPrice: number): Promise<boolean> {
+  /**
+   * Backfills initialStopLoss, stopLossPrice, and targetPrice on a recovered OPEN audit
+   * record if it was created before those fields were persisted.
+   */
+  syncAuditLevelsIfMissing(
+    auditId: string,
+    initialStopLoss: number,
+    stopLossPrice: number,
+    targetPrice: number
+  ): void {
+    const rec = this.audits.find((a) => a.auditId === auditId);
+    if (!rec || rec.status !== 'OPEN') return;
+    let changed = false;
+    if (rec.initialStopLoss == null && Number.isFinite(initialStopLoss) && initialStopLoss > 0) {
+      rec.initialStopLoss = round2(initialStopLoss);
+      changed = true;
+    }
+    if (rec.stopLossPrice == null && Number.isFinite(stopLossPrice) && stopLossPrice > 0) {
+      rec.stopLossPrice = round2(stopLossPrice);
+      changed = true;
+    }
+    if (rec.targetPrice == null && Number.isFinite(targetPrice) && targetPrice > 0) {
+      rec.targetPrice = round2(targetPrice);
+      changed = true;
+    }
+    if (changed) {
+      this.onStateChanged?.();
+    }
+  }
+
+  async modifyBrokerStopLoss(
+    auditId: string,
+    newTriggerPrice: number,
+    meta?: { triggerSource?: string; optionLtp?: number; reason?: string }
+  ): Promise<boolean> {
     const rec = this.audits.find((a) => a.auditId === auditId);
     if (!rec || rec.status !== 'OPEN' || !rec.slOrderId) return false;
 
+    const previousSl = rec.stopLossPrice ?? rec.initialStopLoss ?? null;
     const triggerPx = roundToTick(newTriggerPrice);
     const limitPx = roundToTick(Math.max(0.05, triggerPx - 1.0));
 
@@ -1106,7 +1315,18 @@ export class ExecutionEngine {
       if (!mod.ok) return false;
     }
 
-    rec.notes += ` | Broker SL (${rec.slOrderId}) trailed to ₹${triggerPx}.`;
+    rec.stopLossPrice = triggerPx;
+    const reasonText =
+      meta?.reason || `Broker SL (${rec.slOrderId}) trailed from ₹${previousSl ?? 'N/A'} to ₹${triggerPx}`;
+    rec.notes += ` | Broker SL (${rec.slOrderId}) trailed to ₹${triggerPx} (${getIstTimeHHMMSS()} IST).`;
+    this.onPositionAdjustment?.({
+      auditIdRef: rec.auditId,
+      triggerSource: meta?.triggerSource || 'TRAILING_SL',
+      previousSl,
+      newSl: triggerPx,
+      optionLtp: meta?.optionLtp ?? this.wsFeed.getTick(rec.instrumentKey)?.ltp ?? rec.fillPrice,
+      reason: reasonText,
+    });
     this.onStateChanged?.();
     return true;
   }
@@ -1165,17 +1385,22 @@ export class ExecutionEngine {
     const rec = this.audits.find((a) => a.auditId === args.auditId);
     if (!rec || rec.status !== 'OPEN') return null;
 
+    const exitNow = new Date();
+    const exitIso = exitNow.toISOString();
+    const exitTimeIst = getIstTimeHHMMSS(exitNow);
     const charges = calculateIndianFnOCharges(rec.fillPrice, args.exitPrice, rec.quantity);
     const gross = round2((args.exitPrice - rec.fillPrice) * rec.quantity);
     const net = round2(gross - charges.totalCharges);
 
     rec.exitPrice = round2(args.exitPrice);
+    rec.exitTimestamp = exitIso;
+    rec.endTimeIst = exitTimeIst;
     rec.chargesBreakdown = charges;
     rec.grossPnlInr = gross;
     rec.netPnlInr = net;
     rec.status = args.exitStatus;
     rec.forensicTag = args.forensicTag ?? (args.exitStatus === 'SL_HIT' ? 'SL_WICK_OUT' : 'MONITORING');
-    rec.notes += ` | Cancelled resting SL (${rec.slOrderId}) before ${args.exitStatus} exit @ ₹${rec.exitPrice}.`;
+    rec.notes += ` | Cancelled resting SL (${rec.slOrderId}) before ${args.exitStatus} exit @ ₹${rec.exitPrice} (${exitTimeIst} IST).`;
 
     if (args.exitStatus === 'SL_HIT') {
       this.consecutiveFullSlCount += 1;
@@ -1196,6 +1421,10 @@ export class ExecutionEngine {
     return [...this.audits];
   }
 
+  getTodayAuditRecords(todayIst = getIstDateString()): ExecutionAuditRecord[] {
+    return this.audits.filter((a) => a.dateIst === todayIst);
+  }
+
   getExecutionAuditSummary(): {
     mode: ExecutionMode;
     liveBrokerDispatchEnabled: boolean;
@@ -1208,6 +1437,8 @@ export class ExecutionEngine {
       abortedCount: number;
       grossPnlInr: number;
       totalChargesInr: number;
+      realizedNetPnlInr: number;
+      unrealizedNetPnlInr: number;
       netPnlInr: number;
       winRatePct: number;
       avgSlippagePts: number;
@@ -1216,14 +1447,37 @@ export class ExecutionEngine {
     };
     audits: ExecutionAuditRecord[];
   } {
-    const filled = this.audits.filter((a) => a.fillPrice > 0);
+    // Always display TODAY'S IST trades only in the application UI
+    const todayAudits = this.getTodayAuditRecords();
+    const filled = todayAudits.filter((a) => a.fillPrice > 0);
     const resolved = filled.filter((a) => a.status !== 'OPEN');
     const open = filled.filter((a) => a.status === 'OPEN');
-    const aborted = this.audits.filter((a) => a.status.startsWith('ABORTED_'));
+    const aborted = todayAudits.filter((a) => a.status.startsWith('ABORTED_'));
 
-    const grossPnl = round2(resolved.reduce((s, a) => s + a.grossPnlInr, 0));
-    const totalCharges = round2(resolved.reduce((s, a) => s + a.chargesBreakdown.totalCharges, 0));
-    const netPnl = round2(resolved.reduce((s, a) => s + a.netPnlInr, 0));
+    const realizedGross = round2(resolved.reduce((s, a) => s + a.grossPnlInr, 0));
+    const realizedCharges = round2(resolved.reduce((s, a) => s + a.chargesBreakdown.totalCharges, 0));
+    const realizedNetPnl = round2(resolved.reduce((s, a) => s + a.netPnlInr, 0));
+
+    // Compute live MTM unrealized P&L for OPEN legs so header Net ALWAYS reconciles 100% with channel tiles
+    let unrealizedGross = 0;
+    let unrealizedCharges = 0;
+    let unrealizedNetPnl = 0;
+    for (const a of open) {
+      const tick = this.wsFeed.getTick(a.instrumentKey);
+      const liveLtp = tick && tick.ltp > 0 ? tick.ltp : a.fillPrice;
+      const g = (liveLtp - a.fillPrice) * a.quantity;
+      const ch = a.chargesBreakdown.totalCharges;
+      unrealizedGross += g;
+      unrealizedCharges += ch;
+      unrealizedNetPnl += g - ch;
+    }
+    unrealizedGross = round2(unrealizedGross);
+    unrealizedCharges = round2(unrealizedCharges);
+    unrealizedNetPnl = round2(unrealizedNetPnl);
+
+    const grossPnl = round2(realizedGross + unrealizedGross);
+    const totalCharges = round2(realizedCharges + unrealizedCharges);
+    const netPnl = round2(realizedNetPnl + unrealizedNetPnl);
     const wins = resolved.filter((a) => a.netPnlInr >= 0).length;
 
     return {
@@ -1232,12 +1486,14 @@ export class ExecutionEngine {
       killSwitch: this.getKillSwitchState(),
       shadowVetoAudit: this.shadowVetoSummary,
       totals: {
-        totalExecutions: this.audits.length,
+        totalExecutions: todayAudits.length,
         resolvedCount: resolved.length,
         openCount: open.length,
         abortedCount: aborted.length,
         grossPnlInr: grossPnl,
         totalChargesInr: totalCharges,
+        realizedNetPnlInr: realizedNetPnl,
+        unrealizedNetPnlInr: unrealizedNetPnl,
         netPnlInr: netPnl,
         winRatePct: resolved.length > 0 ? round2((wins / resolved.length) * 100) : 0,
         avgSlippagePts:
@@ -1253,7 +1509,7 @@ export class ExecutionEngine {
             ? round2(filled.reduce((s, a) => s + a.bidAskSpreadPct, 0) / filled.length)
             : 0,
       },
-      audits: this.getAuditRecords(),
+      audits: todayAudits,
     };
   }
 }

@@ -11,6 +11,8 @@ interface SimpleMarketsViewProps {
     connected: boolean;
     liveDataActive?: boolean;
     liveInstrumentsCount?: number;
+    marketClosedPaused?: boolean;
+    nextResumeIstLabel?: string | null;
     transportNotice?: string | null;
     lastError?: string | null;
   } | null;
@@ -111,7 +113,9 @@ export const SimpleMarketsView: React.FC<SimpleMarketsViewProps> = ({
               Orchestrated Markets
             </h1>
             <p className="text-xs text-slate-400 mt-1">
-              {wsFeed?.liveDataActive
+              {wsFeed?.marketClosedPaused
+                ? `Market Closed · Upstox Paused (08:30–15:50 IST trading days only). Showing last real closing prices from PostgreSQL${wsFeed.nextResumeIstLabel ? ` · Resumes ${wsFeed.nextResumeIstLabel}` : ''}.`
+                : wsFeed?.liveDataActive
                 ? `Streaming real-time Upstox quotes across ${wsFeed.liveInstrumentsCount ?? 13} instruments (active in Paper & Live modes).`
                 : 'NIFTY 50, BANK NIFTY, BSE SENSEX, and Top 10 NSE stocks scanned continuously by the AstraQ AI model.'}
             </p>

@@ -359,6 +359,12 @@ export interface ExecutionAuditRecord {
   mode: ExecutionMode;
   dateIst: string;
   timestamp: string;
+  /** Exact IST start/entry wall-clock time ('HH:mm:ss') */
+  startTimeIst?: string;
+  /** Exact UTC ISO timestamp when position settled/closed (null while OPEN) */
+  exitTimestamp?: string | null;
+  /** Exact IST end/exit wall-clock time ('HH:mm:ss', null while OPEN) */
+  endTimeIst?: string | null;
   symbol: string;
   instrumentKey: string;
   direction: 'BUY_CALL' | 'BUY_PUT';
@@ -373,6 +379,12 @@ export interface ExecutionAuditRecord {
   quantity: number;
   signalPrice: number;
   fillPrice: number;
+  /** Initial protective Stop-Loss price set at entry (persisted permanently) */
+  initialStopLoss?: number | null;
+  /** Current (or final when closed) Stop-Loss price including any trailing updates */
+  stopLossPrice?: number | null;
+  /** Target price set at entry (persisted permanently) */
+  targetPrice?: number | null;
   exitPrice: number | null;
   bidAskSpreadPct: number;
   repriceAttempts: number;

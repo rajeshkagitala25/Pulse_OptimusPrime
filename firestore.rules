@@ -18,6 +18,12 @@ service cloud.firestore {
         && request.auth.token.email_verified == true;
     }
 
+    function isDesignatedOwnerEmail() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'rajeshkagitala@gmail.com';
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -35,6 +41,54 @@ service cloud.firestore {
     }
 
     // --- Pillar 2: Entity Validation Blueprints ---
+    function isValidUserSsoProfile(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'email', 'displayName', 'providerId', 'role',
+          'loginCount', 'createdAt', 'lastLoginAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'email', 'displayName', 'photoURL', 'providerId', 'role',
+          'loginCount', 'lastDeviceHint', 'createdAt', 'lastLoginAt', 'updatedAt'
+        ])
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && data.email is string
+        && data.email == request.auth.token.email
+        && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512))
+        && data.providerId == 'google.com'
+        && ((isDesignatedOwnerEmail() && data.role == 'OWNER') || (!isDesignatedOwnerEmail() && data.role == 'VIEWER'))
+        && data.loginCount is int && data.loginCount >= 1 && data.loginCount <= 1000000
+        && (!('lastDeviceHint' in data) || (data.lastDeviceHint is string && data.lastDeviceHint.size() <= 120))
+        && data.createdAt is timestamp
+        && data.lastLoginAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRuntimeSnapshot(data, userId, snapshotId) {
+      return data.keys().hasAll([
+          'userId', 'snapshotId', 'schemaVersion', 'dateIst', 'itemCount',
+          'payload', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'snapshotId', 'schemaVersion', 'dateIst', 'itemCount',
+          'payload', 'createdAt', 'updatedAt'
+        ])
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && data.snapshotId == snapshotId
+        && data.snapshotId in [
+          'daily_ledger', 'live_samples', 'decision_events', 'readiness_state', 'model_meta'
+        ]
+        && data.schemaVersion == 1
+        && isValidDateIst(data.dateIst)
+        && data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 5000
+        && data.payload is map && data.payload.keys().size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidMlModelVaultV2(data, userId, modelId) {
       return data.keys().hasAll([
           'userId', 'modelId', 'version', 'schemaVersion', 'serializedBytes',
@@ -73,9 +127,13 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'userId', 'auditId', 'clientOrderId', 'brokerOrderId', 'slOrderId', 'mode',
-          'dateIst', 'symbol', 'direction', 'strategyMode', 'marketRegime',
-          'strike', 'lots', 'signalPrice', 'fillPrice', 'slippagePts', 'slippagePct',
-          'totalChargesInr', 'grossPnlInr', 'netPnlInr', 'status', 'createdAt'
+          'dateIst', 'timestampIso', 'startTimeIst', 'exitTimestampIso', 'endTimeIst',
+          'symbol', 'instrumentKey', 'direction', 'optionType',
+          'strategyMode', 'marketRegime', 'calibratedProbPct', 'vixAtEntry',
+          'strike', 'lots', 'quantity', 'signalPrice', 'fillPrice',
+          'initialStopLoss', 'stopLossPrice', 'targetPrice', 'exitPrice',
+          'slippagePts', 'slippagePct', 'totalChargesInr', 'grossPnlInr', 'netPnlInr',
+          'status', 'forensicTag', 'notes', 'createdAt'
         ])
         && data.userId == request.auth.uid
         && data.userId == userId
@@ -86,20 +144,35 @@ service cloud.firestore {
         && (!('slOrderId' in data) || (data.slOrderId is string && data.slOrderId.size() <= 128))
         && data.mode in ['PAPER', 'SEMI_AUTO', 'LIVE']
         && isValidDateIst(data.dateIst)
+        && (!('timestampIso' in data) || (data.timestampIso is string && data.timestampIso.size() <= 40))
+        && (!('startTimeIst' in data) || (data.startTimeIst is string && data.startTimeIst.size() <= 16))
+        && (!('exitTimestampIso' in data) || (data.exitTimestampIso is string && data.exitTimestampIso.size() <= 40))
+        && (!('endTimeIst' in data) || (data.endTimeIst is string && data.endTimeIst.size() <= 16))
         && data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 32
+        && (!('instrumentKey' in data) || (data.instrumentKey is string && data.instrumentKey.size() <= 64))
         && data.direction in ['BUY_CALL', 'BUY_PUT']
+        && (!('optionType' in data) || data.optionType in ['CE', 'PE'])
         && (!('strategyMode' in data) || (data.strategyMode is string && data.strategyMode.size() <= 32))
         && (!('marketRegime' in data) || (data.marketRegime is string && data.marketRegime.size() <= 32))
+        && (!('calibratedProbPct' in data) || (data.calibratedProbPct is number && data.calibratedProbPct >= 0 && data.calibratedProbPct <= 100))
+        && (!('vixAtEntry' in data) || (data.vixAtEntry is number && data.vixAtEntry >= 0 && data.vixAtEntry <= 150))
         && data.strike is number && data.strike >= 0 && data.strike <= 200000
         && data.lots is number && data.lots >= 0 && data.lots <= 500
+        && (!('quantity' in data) || (data.quantity is number && data.quantity >= 0 && data.quantity <= 50000))
         && data.signalPrice is number && data.signalPrice >= 0 && data.signalPrice <= 100000
         && data.fillPrice is number && data.fillPrice >= 0 && data.fillPrice <= 100000
+        && (!('initialStopLoss' in data) || (data.initialStopLoss is number && data.initialStopLoss >= 0 && data.initialStopLoss <= 100000))
+        && (!('stopLossPrice' in data) || (data.stopLossPrice is number && data.stopLossPrice >= 0 && data.stopLossPrice <= 100000))
+        && (!('targetPrice' in data) || (data.targetPrice is number && data.targetPrice >= 0 && data.targetPrice <= 100000))
+        && (!('exitPrice' in data) || (data.exitPrice is number && data.exitPrice >= 0 && data.exitPrice <= 100000))
         && (!('slippagePts' in data) || data.slippagePts is number)
         && (!('slippagePct' in data) || data.slippagePct is number)
         && data.totalChargesInr is number && data.totalChargesInr >= 0
         && data.grossPnlInr is number
         && data.netPnlInr is number
         && data.status is string && data.status.size() >= 1 && data.status.size() <= 40
+        && (!('forensicTag' in data) || (data.forensicTag is string && data.forensicTag.size() <= 40))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 600))
         && data.createdAt is timestamp;
     }
 
@@ -110,7 +183,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'userId', 'dateIst', 'barsRecorded', 'expectedBars', 'completenessPct',
-          'spotClose', 'avgVix', 'approxBytes', 'storageKey', 'createdAt', 'updatedAt'
+          'spotClose', 'avgVix', 'approxBytes', 'storageKey', 'bars', 'createdAt', 'updatedAt'
         ])
         && data.userId == request.auth.uid
         && data.userId == userId
@@ -123,6 +196,7 @@ service cloud.firestore {
         && data.avgVix is number && data.avgVix >= 0 && data.avgVix <= 150
         && data.approxBytes is number && data.approxBytes >= 0 && data.approxBytes <= 2000000
         && data.storageKey is string && data.storageKey.size() >= 1 && data.storageKey.size() <= 160
+        && (!('bars' in data) || (data.bars is list && data.bars.size() <= 90))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -155,7 +229,60 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    // --- Collection 1: /users/{userId}/mlModelsV2/{modelId} ---
+    // --- Collection 0: /users/{userId}/profile/{docId} (Google SSO Profile — Strict PII Isolation) ---
+    match /users/{userId}/profile/{docId} {
+      allow get: if isVerifiedOwner(userId) && docId == 'sso' && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && docId == 'sso'
+        && isValidUserSsoProfile(incoming(), userId)
+        && incoming().loginCount == 1
+        && incoming().createdAt == request.time
+        && incoming().lastLoginAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && docId == 'sso'
+        && isValidUserSsoProfile(incoming(), userId)
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().email == existing().email
+        && incoming().providerId == existing().providerId
+        && incoming().role == existing().role
+        && incoming().createdAt == existing().createdAt
+        && incoming().loginCount == existing().loginCount + 1
+        && incoming().lastLoginAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'photoURL', 'loginCount', 'lastDeviceHint', 'lastLoginAt', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // --- Collection 1: /users/{userId}/runtimeSnapshots/{snapshotId} (Native-Map State Vault) ---
+    match /users/{userId}/runtimeSnapshots/{snapshotId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(snapshotId) && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(snapshotId)
+        && isValidRuntimeSnapshot(incoming(), userId, snapshotId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(snapshotId)
+        && isValidRuntimeSnapshot(incoming(), userId, snapshotId)
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().snapshotId == existing().snapshotId
+        && incoming().schemaVersion == existing().schemaVersion
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'dateIst', 'itemCount', 'payload', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // --- Collection 2: /users/{userId}/mlModelsV2/{modelId} ---
     match /users/{userId}/mlModelsV2/{modelId} {
       allow get: if isVerifiedOwner(userId) && isValidId(modelId) && (resource == null || existing().userId == request.auth.uid);
       allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
@@ -179,7 +306,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // --- Collection 2: /users/{userId}/executionAudits/{auditId} (Terminal-State Locked Audit Ledger) ---
+    // --- Collection 3: /users/{userId}/executionAudits/{auditId} (Terminal-State Locked Audit Ledger) ---
     match /users/{userId}/executionAudits/{auditId} {
       allow get: if isVerifiedOwner(userId) && isValidId(auditId) && (resource == null || existing().userId == request.auth.uid);
       allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
@@ -192,19 +319,19 @@ service cloud.firestore {
         && isValidExecutionAuditRecord(incoming(), userId, auditId)
         && existing().userId == request.auth.uid
         && existing().status == 'OPEN'
-        && incoming().status != 'OPEN'
         && incoming().userId == existing().userId
         && incoming().auditId == existing().auditId
         && incoming().clientOrderId == existing().clientOrderId
         && incoming().brokerOrderId == existing().brokerOrderId
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'status', 'totalChargesInr', 'grossPnlInr', 'netPnlInr'
+          'status', 'exitPrice', 'exitTimestampIso', 'endTimeIst', 'stopLossPrice',
+          'totalChargesInr', 'grossPnlInr', 'netPnlInr', 'forensicTag', 'notes'
         ]);
       allow delete: if false;
     }
 
-    // --- Collection 3: /users/{userId}/marketArchives/{dateIst} ---
+    // --- Collection 4: /users/{userId}/marketArchives/{dateIst} ---
     match /users/{userId}/marketArchives/{dateIst} {
       allow get: if isVerifiedOwner(userId) && isValidDateIst(dateIst) && (resource == null || existing().userId == request.auth.uid);
       allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
@@ -223,12 +350,12 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'barsRecorded', 'expectedBars', 'completenessPct',
-          'spotClose', 'avgVix', 'approxBytes', 'storageKey', 'updatedAt'
+          'spotClose', 'avgVix', 'approxBytes', 'storageKey', 'bars', 'updatedAt'
         ]);
       allow delete: if false;
     }
 
-    // --- Collection 4: /users/{userId}/regimeStats/{regimeId} ---
+    // --- Collection 5: /users/{userId}/regimeStats/{regimeId} ---
     match /users/{userId}/regimeStats/{regimeId} {
       allow get: if isVerifiedOwner(userId) && isValidId(regimeId) && (resource == null || existing().userId == request.auth.uid);
       allow list: if isVerifiedOwner(userId) && existing().userId == request.auth.uid;
@@ -249,6 +376,123 @@ service cloud.firestore {
           'rolling30dTrades', 'winRatePct', 'netExpectancyInr', 'netProfitFactor',
           'slWickOutRatePct', 'activeRegimeMultiplier', 'slAtrWideningPct', 'updatedAt'
         ]);
+      allow delete: if false;
+    }
+
+    // --- Pillar 2 Validator: Mirrored PostgreSQL Failover Backup Tables (9 Collections) ---
+    function isValidFailoverBackupDoc(data, userId, expectedTable, docId) {
+      return docId == 'latest'
+        && data.keys().hasAll([
+          'userId', 'tableName', 'dateIst', 'rowCount', 'rows',
+          'mirroredAtIso', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'tableName', 'dateIst', 'rowCount', 'rows',
+          'mirroredAtIso', 'createdAt', 'updatedAt'
+        ])
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && data.tableName == expectedTable
+        && isValidDateIst(data.dateIst)
+        && data.rowCount is int && data.rowCount >= 0 && data.rowCount <= 200
+        && data.rows is list && data.rows.size() <= 100
+        && data.mirroredAtIso is string && data.mirroredAtIso.size() >= 10 && data.mirroredAtIso.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function canCreateFailoverBackup(userId, expectedTable, docId) {
+      return isVerifiedOwner(userId)
+        && isDesignatedOwnerEmail()
+        && isValidFailoverBackupDoc(incoming(), userId, expectedTable, docId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+    }
+
+    function canUpdateFailoverBackup(userId, expectedTable, docId) {
+      return isVerifiedOwner(userId)
+        && isDesignatedOwnerEmail()
+        && isValidFailoverBackupDoc(incoming(), userId, expectedTable, docId)
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().tableName == existing().tableName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'dateIst', 'rowCount', 'rows', 'mirroredAtIso', 'updatedAt'
+        ]);
+    }
+
+    // --- 9 Mirrored PostgreSQL Failover Backup Collections (Read ONLY if PostgreSQL is unreachable) ---
+    match /users/{userId}/backup_users/{docId} {
+      allow get: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && docId == 'latest' && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && existing().userId == request.auth.uid;
+      allow create: if canCreateFailoverBackup(userId, 'backup_users', docId);
+      allow update: if canUpdateFailoverBackup(userId, 'backup_users', docId);
+      allow delete: if false;
+    }
+
+    match /users/{userId}/backup_user_preferences/{docId} {
+      allow get: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && docId == 'latest' && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && existing().userId == request.auth.uid;
+      allow create: if canCreateFailoverBackup(userId, 'backup_user_preferences', docId);
+      allow update: if canUpdateFailoverBackup(userId, 'backup_user_preferences', docId);
+      allow delete: if false;
+    }
+
+    match /users/{userId}/backup_orders_audit/{docId} {
+      allow get: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && docId == 'latest' && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && existing().userId == request.auth.uid;
+      allow create: if canCreateFailoverBackup(userId, 'backup_orders_audit', docId);
+      allow update: if canUpdateFailoverBackup(userId, 'backup_orders_audit', docId);
+      allow delete: if false;
+    }
+
+    match /users/{userId}/backup_position_adjustments/{docId} {
+      allow get: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && docId == 'latest' && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && existing().userId == request.auth.uid;
+      allow create: if canCreateFailoverBackup(userId, 'backup_position_adjustments', docId);
+      allow update: if canUpdateFailoverBackup(userId, 'backup_position_adjustments', docId);
+      allow delete: if false;
+    }
+
+    match /users/{userId}/backup_ai_decisions/{docId} {
+      allow get: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && docId == 'latest' && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && existing().userId == request.auth.uid;
+      allow create: if canCreateFailoverBackup(userId, 'backup_ai_decisions', docId);
+      allow update: if canUpdateFailoverBackup(userId, 'backup_ai_decisions', docId);
+      allow delete: if false;
+    }
+
+    match /users/{userId}/backup_counterfactual_outcomes/{docId} {
+      allow get: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && docId == 'latest' && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && existing().userId == request.auth.uid;
+      allow create: if canCreateFailoverBackup(userId, 'backup_counterfactual_outcomes', docId);
+      allow update: if canUpdateFailoverBackup(userId, 'backup_counterfactual_outcomes', docId);
+      allow delete: if false;
+    }
+
+    match /users/{userId}/backup_model_registry/{docId} {
+      allow get: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && docId == 'latest' && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && existing().userId == request.auth.uid;
+      allow create: if canCreateFailoverBackup(userId, 'backup_model_registry', docId);
+      allow update: if canUpdateFailoverBackup(userId, 'backup_model_registry', docId);
+      allow delete: if false;
+    }
+
+    match /users/{userId}/backup_market_bars_5m/{docId} {
+      allow get: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && docId == 'latest' && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && existing().userId == request.auth.uid;
+      allow create: if canCreateFailoverBackup(userId, 'backup_market_bars_5m', docId);
+      allow update: if canUpdateFailoverBackup(userId, 'backup_market_bars_5m', docId);
+      allow delete: if false;
+    }
+
+    match /users/{userId}/backup_user_usage_events/{docId} {
+      allow get: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && docId == 'latest' && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isVerifiedOwner(userId) && isDesignatedOwnerEmail() && existing().userId == request.auth.uid;
+      allow create: if canCreateFailoverBackup(userId, 'backup_user_usage_events', docId);
+      allow update: if canUpdateFailoverBackup(userId, 'backup_user_usage_events', docId);
       allow delete: if false;
     }
   }

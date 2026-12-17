@@ -21,13 +21,19 @@ import { createServer as createViteServer } from 'vite';
 import { createPulseOptimusEngine } from './src/bootstrap.ts';
 import { CORE_INDEX_SPECS } from './src/core/instrumentMaster.ts';
 import { TOP_10_NSE_STOCK_SPECS } from './src/core/stockUniverse.ts';
-import { getIstDateString, getIstTimeHHMM, isTradingDay } from './src/core/sessionClock.ts';
+import {
+  getIstDateString,
+  getIstTimeHHMM,
+  getUpstoxFeedPauseState,
+  isTradingDay,
+  isUpstoxFeedWindowOpen,
+} from './src/core/sessionClock.ts';
 import { UpstoxV3FeedAdapter } from './src/feeds/marketFeedAdapter.ts';
 import { MultiAssetOrchestrator } from './src/runtime/multiAssetOrchestrator.ts';
 import { createStateRepositoryFromEnv } from './src/runtime/stateRepository.ts';
 import { TelegramReporter } from './src/runtime/telegramReporter.ts';
 import { createV2Router } from './src/server/v2Routes.ts';
-import { CockpitWsServer } from './src/server/wsServer.ts';
+import { CockpitWsServer, LivePulseWsServer } from './src/server/wsServer.ts';
 
 import { buildOptionChain, computeFnOTaxReport, NIFTY_LOT_SIZE } from './src/lib/quant.ts';
 import { getOrBuildHistoricalCorpusV2, extractFeatureVector35 } from './src/lib/historicalMlCorpus.ts';
@@ -68,6 +74,7 @@ import {
 import { UpstoxTokenLifecycleManager } from './src/lib/upstoxTokenLifecycle.ts';
 import {
   AstraqStateStore,
+  validateBrainModelStructure,
   verifyRetainedBrainModel,
   type LiveMicroSampleRecord,
 } from './src/lib/astraqStateStore.ts';
@@ -87,16 +94,95 @@ import type {
   TwoSpecialistBrainModelV2,
   WalkForwardBenchmarkReport,
 } from './src/lib/hybridBrainTypes.ts';
+import { adminAuth } from './src/lib/firebase-admin.ts';
+import {
+  isOwnerToken,
+  OWNER_EMAIL,
+  requireAuth,
+  requireOwnerAuth,
+  type AuthRequest,
+} from './src/middleware/auth.ts';
+import { isSqlConfigured } from './src/db/index.ts';
+import {
+  ALLOWED_POSTGRES_TABLES,
+  cleanPreTodayRecordsPg,
+  deactivateActiveBrokerTokenPg,
+  ensureDefaultRecordsPg,
+  exportAllPostgresSnapshot,
+  exportNineFailoverBackupTablesPg,
+  getPostgresConnectivityAndUtilityReport,
+  inspectPostgresTablePreview,
+  loadDecisionEventsPg,
+  loadLastClosingPricesPg,
+  loadLatestDailyLedgerSnapshotPg,
+  loadLiveSamplesPg,
+  loadMarketArchivesPg,
+  loadModelSnapshotPg,
+  loadReadinessStatePg,
+  logAiDecisionPg,
+  logPositionAdjustmentPg,
+  logUserUsageEventPg,
+  saveDailyLedgerSnapshotPg,
+  saveDecisionEventsPg,
+  saveLiveSamplesPg,
+  saveMarketArchivesPg,
+  saveModelSnapshotPg,
+  saveReadinessStatePg,
+  saveRegimeStatsPg,
+  saveSettingsSnapshotPg,
+  upsertCounterfactualOutcomePg,
+  upsertOrRotateBrokerTokenSessionPg,
+  upsertOrRotateSsoSessionPg,
+  upsertSsoUserPg,
+  type PostgresTableName,
+} from './src/db/postgresRepository.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
+const SETTINGS_READ_ONLY_MESSAGE =
+  'Settings are locked in read-only mode across all devices to protect multi-user access.';
+
+async function verifyFirebaseSsoBearer(authHeader: string | undefined): Promise<{
+  ok: boolean;
+  uid?: string;
+  email?: string;
+  emailVerified?: boolean;
+  isOwner?: boolean;
+  error?: string;
+}> {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return { ok: false, error: 'Missing Google SSO Firebase ID token.' };
+  }
+  const idToken = authHeader.slice(7).trim();
+  if (idToken.length < 40 || idToken.length > 4096) {
+    return { ok: false, error: 'Invalid Firebase ID token format.' };
+  }
+  try {
+    const decoded = await adminAuth.verifyIdToken(idToken);
+    if (!decoded.uid || !decoded.email) {
+      return { ok: false, error: 'Unable to verify Google SSO account identity.' };
+    }
+    const emailLower = decoded.email.toLowerCase();
+    const emailVerified = Boolean(decoded.email_verified);
+    return {
+      ok: true,
+      uid: decoded.uid,
+      email: emailLower,
+      emailVerified,
+      isOwner: emailVerified && emailLower === OWNER_EMAIL,
+    };
+  } catch (error) {
+    console.error('Error verifying Firebase ID token:', error);
+    return { ok: false, error: 'Invalid or expired Google SSO session token.' };
+  }
+}
 
 async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '512kb' }));
+  app.use(express.json({ limit: '1mb' }));
 
   // 1. Initialize Proven PulseOptimus Multi-Asset Spine
   const engine = createPulseOptimusEngine();
@@ -147,10 +233,20 @@ async function startServer(): Promise<void> {
 
   // Automatically restore daily execution ledger & risk settings (liveBrokerDispatchEnabled stays strictly FALSE)
   executionEngine.restoreDailyLedgerSnapshot(bootHydrated.dailyLedger, getIstDateString());
+  let livePulseWsRef: LivePulseWsServer | null = null;
+  let pgHydrateTriggerRef: (() => Promise<void>) | null = null;
+  executionEngine.setPositionAdjustmentListener((adj) => {
+    if (isSqlConfigured()) {
+      void (pgHydrateTriggerRef ? pgHydrateTriggerRef() : Promise.resolve())
+        .then(() => logPositionAdjustmentPg(adj))
+        .catch((err) => console.error('[CloudSQL] position_adjustments write error:', err));
+    }
+  });
   executionEngine.setStateChangeListener(() => {
     astraqStateStore.scheduleSaveDailyLedger(
       executionEngine.exportDailyLedgerSnapshot(getIstDateString())
     );
+    livePulseWsRef?.broadcastNow('PULSE_UPDATE');
   });
 
   const corpusV2 = getOrBuildHistoricalCorpusV2();
@@ -304,6 +400,11 @@ async function startServer(): Promise<void> {
           null,
       });
     },
+    seedDecisionEvents: bootHydrated.decisionEvents,
+    onDecisionEventsChanged: (events) => {
+      astraqStateStore.saveDecisionEvents(events);
+      livePulseWsRef?.broadcastNow('PULSE_UPDATE');
+    },
     getLatestWalkForward: () => latestWalkForwardReport,
     setLatestWalkForward: (nextWf) => {
       latestWalkForwardReport = nextWf;
@@ -322,23 +423,61 @@ async function startServer(): Promise<void> {
         severity: 'INFO',
       });
     },
+    onEnsurePostgresReady: async () => {
+      if (pgHydrateTriggerRef) {
+        await pgHydrateTriggerRef();
+      }
+    },
+    onAiDecisionEvaluated: async (decision) => {
+      if (!isSqlConfigured()) return null;
+      if (pgHydrateTriggerRef) await pgHydrateTriggerRef();
+      return await logAiDecisionPg(decision);
+    },
+    onCounterfactualOutcome: async (outcome) => {
+      if (!isSqlConfigured()) return;
+      if (pgHydrateTriggerRef) await pgHydrateTriggerRef();
+      await upsertCounterfactualOutcomePg(outcome);
+    },
   });
   autonomousDaemon.start();
 
-  // 4. Upstox V3 Auto-Token Lifecycle (08:30 IST Request + Notifier Webhook + Firestore Persistence + 401 Watchdog)
+  // 4. Upstox V3 Auto-Token Lifecycle (08:30 IST Request + Notifier Webhook + Append-Only Postgres Session + 401 Watchdog)
   const tokenLifecycle = new UpstoxTokenLifecycleManager({
     onApplyHotReloadToken: async (token) => {
       const wsStatus = await wsFeed.connectLiveUpstoxV3(token);
       autonomousDaemon.onLiveTokenReady();
+      if (isSqlConfigured()) {
+        const statusSnap = tokenLifecycle.getStatus();
+        void (pgHydrateTriggerRef ? pgHydrateTriggerRef() : Promise.resolve())
+          .then(() =>
+            upsertOrRotateBrokerTokenSessionPg({
+              provider: 'UPSTOX_V3',
+              tokenRaw: token,
+              tokenMasked: statusSnap.tokenMasked || `${token.slice(0, 6)}…${token.slice(-4)}`,
+              source: statusSnap.tokenSource || 'RUNTIME_TOKEN',
+              issuedIstDate: statusSnap.issuedIstDate || getIstDateString(),
+              expiresAtIso:
+                statusSnap.expiresAtIso || new Date(Date.now() + 18 * 60 * 60 * 1000).toISOString(),
+              rotationReason: 'HOT_RELOAD_TOKEN_APPLIED',
+            })
+          )
+          .catch((err) => console.error('[CloudSQL] broker_token_sessions rotation error:', err));
+      }
       return {
         wsConnected:
           wsStatus.connected ||
           wsStatus.mode === 'LIVE_UPSTOX_V3' ||
-          wsStatus.mode === 'LIVE_UPSTOX_REST',
+          wsStatus.mode === 'LIVE_UPSTOX_REST' ||
+          wsStatus.mode === 'MARKET_CLOSED_PAUSED',
       };
     },
     onTokenInvalidated: (reason) => {
       wsFeed.disconnectOnTokenExpired(reason);
+      if (isSqlConfigured()) {
+        void deactivateActiveBrokerTokenPg(reason, 'UPSTOX_V3').catch((err) =>
+          console.error('[CloudSQL] deactivateActiveBrokerTokenPg error:', err)
+        );
+      }
     },
     onNotifyTelegram: async ({ severity, title, body }) => {
       try {
@@ -376,6 +515,7 @@ async function startServer(): Promise<void> {
         timestampMs: tick.updatedAtMs,
       });
     }
+    livePulseWsRef?.scheduleBroadcast();
   });
 
   // Attach 401 Watchdog handlers BEFORE connecting live market feed so boot 401s are never missed
@@ -395,9 +535,9 @@ async function startServer(): Promise<void> {
   // Restore persisted Firestore token (if any) & start 08:30 IST scheduler
   await tokenLifecycle.start();
 
-  // Immediately stream real live Upstox market data on boot — even while in Paper Trading mode!
+  // Immediately stream real live Upstox market data on boot ONLY during active 08:30–15:50 IST trading window
   const bootUpstoxToken = tokenLifecycle.getActiveToken();
-  if (bootUpstoxToken && wsFeed.getStatus().mode === 'SIMULATED_TICKBOOK') {
+  if (bootUpstoxToken && wsFeed.getStatus().mode === 'AWAITING_TOKEN' && isUpstoxFeedWindowOpen()) {
     const feedStatus = await wsFeed.connectLiveUpstoxV3(bootUpstoxToken);
     autonomousDaemon.recordSystemEvent(
       feedStatus.liveDataActive ? 'Live Upstox Market Stream Active' : 'Upstox Live Stream Initializing',
@@ -407,6 +547,8 @@ async function startServer(): Promise<void> {
     if (feedStatus.liveDataActive) {
       autonomousDaemon.triggerScanNow();
     }
+  } else if (bootUpstoxToken && !isUpstoxFeedWindowOpen()) {
+    await wsFeed.connectLiveUpstoxV3(bootUpstoxToken); // Stores token & enters clean MARKET_CLOSED_PAUSED state (0 API calls)
   }
 
   // 5. Daily 15% Production-Readiness Tracker (Gemini EOD Briefing + Google Tasks + Gmail)
@@ -478,6 +620,217 @@ async function startServer(): Promise<void> {
   });
   readinessTracker.start();
 
+  // 5b. Lazy Cloud SQL PostgreSQL Hydration & Complete Application Write-Through (NO Eager Startup Probes)
+  let pgInitialHydrationPromise: Promise<void> | null = null;
+  let pgWriteThroughActive = false;
+
+  marketRecorder.setArchiveChangeListener((archive) => {
+    if (pgWriteThroughActive && isSqlConfigured()) {
+      void saveMarketArchivesPg([archive]).catch((err) => {
+        console.error('[CloudSQL] Market archive write-through error:', err);
+      });
+    }
+  });
+
+  readinessTracker.setStateChangeListener((state) => {
+    if (pgWriteThroughActive && isSqlConfigured()) {
+      const status = readinessTracker.getStatus();
+      void saveReadinessStatePg(status.overallCompletionPct, state as unknown as Record<string, unknown>).catch(
+        (err) => {
+          console.error('[CloudSQL] Readiness state write-through error:', err);
+        }
+      );
+    }
+  });
+
+  const syncAllRuntimeStateToPostgres = async (updatedByUserId?: number): Promise<{
+    auditsSaved: number;
+    samplesSaved: number;
+    eventsSaved: number;
+    archivesSaved: number;
+    regimesSaved: number;
+  }> => {
+    if (!isSqlConfigured()) {
+      return { auditsSaved: 0, samplesSaved: 0, eventsSaved: 0, archivesSaved: 0, regimesSaved: 0 };
+    }
+    const todayIst = getIstDateString();
+    const ledgerSnap = executionEngine.exportDailyLedgerSnapshot(todayIst);
+    const audits = executionEngine.getAuditRecords();
+    const regimeDocs = buildRegimePerformanceDocs(audits);
+    const archives = marketRecorder.exportArchivesForCloud(15);
+    const events = autonomousDaemon.getDecisionEventsSnapshot().slice(0, 50);
+    const readinessStatus = readinessTracker.getStatus();
+    const readinessPersisted = readinessTracker.exportPersistedState();
+    const persistenceTelemetry = astraqStateStore.getTelemetry(activeBrainModel.version);
+
+    const lifecycle = tokenLifecycle.getStatus();
+    const safeLifecycleMeta = {
+      tokenStatus: lifecycle.tokenStatus,
+      hasActiveToken: lifecycle.hasActiveToken,
+      tokenSource: lifecycle.tokenSource,
+      tokenMasked: lifecycle.tokenMasked,
+      issuedIstDate: lifecycle.issuedIstDate,
+      expiresAtIso: lifecycle.expiresAtIso,
+      scheduledRequestTimeIst: lifecycle.scheduledRequestTimeIst,
+      triggered401Count: lifecycle.watchdog401.triggeredCount,
+      lastWebhookReceivedAtIso: lifecycle.lastWebhookReceivedAtIso,
+    };
+
+    const trainingSource =
+      liveMicroSamplesRef.length >= 30 ? 'REAL_STREAM_TRAINED' : 'FROZEN_BASE_UNTIL_REAL_DATA';
+
+    const [, samplesSaved, eventsSaved, archivesSaved, regimesSaved] = await Promise.all([
+      saveDailyLedgerSnapshotPg({
+        schemaVersion: 1,
+        ...ledgerSnap,
+        updatedAtIso: new Date().toISOString(),
+      }),
+      saveLiveSamplesPg(liveMicroSamplesRef),
+      saveDecisionEventsPg(events),
+      saveMarketArchivesPg(archives),
+      saveRegimeStatsPg(regimeDocs),
+      saveModelSnapshotPg(
+        {
+          schemaVersion: 1,
+          champion: activeBrainModel,
+          previousChampion: previousChampionModel,
+          ...eodMetaState,
+          predictionFingerprint: persistenceTelemetry.selfTest?.predictionFingerprint ?? null,
+          updatedAtIso: new Date().toISOString(),
+        },
+        trainingSource,
+        liveMicroSamplesRef.length
+      ),
+      saveReadinessStatePg(
+        readinessStatus.overallCompletionPct,
+        readinessPersisted as unknown as Record<string, unknown>
+      ),
+      saveSettingsSnapshotPg(
+        'risk_settings',
+        executionEngine.getRiskSettings() as unknown as Record<string, unknown>,
+        updatedByUserId
+      ),
+      saveSettingsSnapshotPg('upstox_lifecycle_meta', safeLifecycleMeta, updatedByUserId),
+    ]);
+
+    return {
+      auditsSaved: ledgerSnap.audits.length,
+      samplesSaved,
+      eventsSaved,
+      archivesSaved,
+      regimesSaved,
+    };
+  };
+
+  const ensurePostgresHydratedAndSyncedOnce = async (): Promise<void> => {
+    if (!isSqlConfigured()) return;
+    if (pgInitialHydrationPromise) {
+      await pgInitialHydrationPromise;
+      return;
+    }
+    pgInitialHydrationPromise = (async () => {
+      try {
+        const todayIst = getIstDateString();
+        // 0. Ensure explicit default rows exist (`user_preferences` system_default + active frozen `model_registry`)
+        await ensureDefaultRecordsPg(activeBrainModel);
+
+        const [pgModel, pgSamples, pgLedger, pgEvents, pgArchives, pgReadiness, lastCloseQuotes] =
+          await Promise.all([
+            loadModelSnapshotPg().catch(() => null),
+            loadLiveSamplesPg(2000).catch(() => []),
+            loadLatestDailyLedgerSnapshotPg(todayIst).catch(() => null),
+            loadDecisionEventsPg(50, todayIst).catch(() => []),
+            loadMarketArchivesPg(15).catch(() => []),
+            loadReadinessStatePg().catch(() => null),
+            loadLastClosingPricesPg().catch(() => []),
+          ]);
+
+        // Hydrate real last closing quotes for off-hours paused UI display (zero dummy ticks)
+        if (lastCloseQuotes.length > 0) {
+          wsFeed.hydrateLastRealClosingQuotes(lastCloseQuotes);
+        }
+
+        // Record active Upstox broker token in append-only `broker_token_sessions` if present
+        const activeToken = tokenLifecycle.getActiveToken();
+        if (activeToken) {
+          const lc = tokenLifecycle.getStatus();
+          await upsertOrRotateBrokerTokenSessionPg({
+            provider: 'UPSTOX_V3',
+            tokenRaw: activeToken,
+            tokenMasked: lc.tokenMasked || `${activeToken.slice(0, 6)}…${activeToken.slice(-4)}`,
+            source: lc.tokenSource || 'ENV_OR_VAULT',
+            issuedIstDate: lc.issuedIstDate || todayIst,
+            expiresAtIso: lc.expiresAtIso || new Date(Date.now() + 18 * 60 * 60 * 1000).toISOString(),
+            rotationReason: 'INITIAL_RUNTIME_SYNC',
+          });
+        }
+
+        // 1. Non-destructively merge persisted PostgreSQL records into live runtime
+        if (pgLedger) {
+          executionEngine.mergeCloudDailyLedger({
+            dateIst: pgLedger.dateIst,
+            audits: pgLedger.audits,
+            dailyCounters: pgLedger.dailyCounters,
+            todayIst,
+          });
+        }
+        if (pgSamples.length > 0) {
+          autonomousDaemon.mergeCloudLiveSamples(pgSamples);
+        }
+        if (pgEvents.length > 0) {
+          autonomousDaemon.mergeDecisionEvents(pgEvents);
+        }
+        if (pgArchives.length > 0) {
+          const merged = marketRecorder.mergeCloudArchives(pgArchives);
+          if (merged.mergedBars > 0) {
+            latestReplayReport = runRealOptionChainReplay({
+              archives: marketRecorder.getAllArchivesChronological(),
+              lots: 1,
+            });
+          }
+        }
+        if (pgReadiness) {
+          readinessTracker.mergeCloudState(
+            pgReadiness as Parameters<typeof readinessTracker.mergeCloudState>[0]
+          );
+        }
+        if (pgModel && validateBrainModelStructure(pgModel.champion).valid) {
+          if (
+            pgModel.champion.version > activeBrainModel.version ||
+            (pgModel.champion.version === activeBrainModel.version &&
+              pgModel.champion.specialistB.totalMicrostructureSamples >
+                activeBrainModel.specialistB.totalMicrostructureSamples)
+          ) {
+            const check = verifyRetainedBrainModel({
+              model: pgModel.champion,
+              corpus: corpusV2,
+              expectedFingerprint: pgModel.predictionFingerprint,
+            });
+            if (check.passed) {
+              previousChampionModel = pgModel.previousChampion ?? previousChampionModel;
+              commitAndPersistActiveModel(pgModel.champion, {
+                lastAutoTrainIstDate: pgModel.lastAutoTrainIstDate,
+                lastMlTrainIso: pgModel.lastMlTrainIso,
+                lastMlTrainOutcome: pgModel.lastMlTrainOutcome,
+                latestGeminiReflection: pgModel.latestGeminiReflection,
+              });
+            }
+          }
+        }
+
+        // 2. Enable continuous write-through & sync full current state to PostgreSQL
+        pgWriteThroughActive = true;
+        astraqStateStore.enablePostgresWriteThrough();
+        await syncAllRuntimeStateToPostgres();
+      } catch (err) {
+        console.error('[CloudSQL] Lazy first-request hydration failed:', err);
+        pgInitialHydrationPromise = null;
+      }
+    })();
+    await pgInitialHydrationPromise;
+  };
+  pgHydrateTriggerRef = ensurePostgresHydratedAndSyncedOnce;
+
   const getSecretsPresence = () => ({
     geminiApiKey: Boolean(process.env.GEMINI_API_KEY?.trim() && !process.env.GEMINI_API_KEY.startsWith('MY_')),
     upstoxApiKey: Boolean((process.env.UPSTOX_API_KEY || process.env.UPSTOX_CLIENT_ID || '').trim()),
@@ -486,6 +839,222 @@ async function startServer(): Promise<void> {
     upstoxNotifierSecret: Boolean(process.env.UPSTOX_NOTIFIER_SECRET?.trim()),
     telegramBotToken: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
     telegramChatId: Boolean(process.env.TELEGRAM_CHAT_ID?.trim()),
+    cloudSqlPostgres: isSqlConfigured(),
+  });
+
+  // --- Cloud SQL PostgreSQL User Sync, Live Connectivity Status & Settings Data Utility ---
+  app.post('/api/users/sync', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const decoded = req.user!;
+      const email = (decoded.email || '').toLowerCase();
+      if (!email) {
+        res.status(400).json({ ok: false, error: 'Verified email is required for SSO sync.' });
+        return;
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const role: 'OWNER' | 'VIEWER' = isOwnerToken(decoded) ? 'OWNER' : 'VIEWER';
+      const deviceHint =
+        typeof body.lastDeviceHint === 'string' ? body.lastDeviceHint : 'Web Session';
+      const synced = await upsertSsoUserPg({
+        uid: decoded.uid,
+        email,
+        displayName:
+          typeof body.displayName === 'string' && body.displayName.trim()
+            ? body.displayName.trim()
+            : typeof decoded.name === 'string'
+            ? decoded.name
+            : email.split('@')[0],
+        photoUrl:
+          typeof body.photoURL === 'string'
+            ? body.photoURL
+            : typeof decoded.picture === 'string'
+            ? decoded.picture
+            : '',
+        role,
+        lastDeviceHint: deviceHint,
+        incrementLoginCount: body.incrementLoginCount !== false,
+      });
+
+      // Append-only `is_active` SSO session tracking + usage event logging
+      const rawBearer = req.headers.authorization?.slice(7).trim() || `${decoded.uid}:${decoded.auth_time ?? Date.now()}`;
+      const expIso =
+        typeof decoded.exp === 'number'
+          ? new Date(decoded.exp * 1000).toISOString()
+          : new Date(Date.now() + 60 * 60 * 1000).toISOString();
+      if (synced?.id) {
+        await upsertOrRotateSsoSessionPg({
+          userId: synced.id,
+          sessionTokenRaw: rawBearer,
+          expiresAtIso: expIso,
+          deviceHint,
+        });
+        await logUserUsageEventPg({
+          userId: synced.id,
+          sessionId: decoded.uid.slice(0, 24),
+          eventType: 'SIGN_IN',
+          tabName: 'auth',
+          deviceHint,
+          metadata: { role },
+        });
+      }
+
+      void ensurePostgresHydratedAndSyncedOnce();
+
+      res.json({
+        ok: true,
+        user: {
+          id: synced.id,
+          userId: synced.uid,
+          email: synced.email,
+          displayName: synced.displayName,
+          photoURL: synced.photoUrl,
+          providerId: 'google.com' as const,
+          role: synced.role === 'OWNER' ? ('OWNER' as const) : ('VIEWER' as const),
+          loginCount: synced.loginCount,
+          lastDeviceHint: synced.lastDeviceHint,
+        },
+      });
+    } catch (error) {
+      console.error('Failed to sync SSO user to Cloud SQL:', error);
+      res.status(500).json({ ok: false, error: 'Unable to sync user profile to database.' });
+    }
+  });
+
+  app.post('/api/usage/event', async (req, res) => {
+    try {
+      if (!isSqlConfigured()) {
+        res.json({ ok: true, skipped: true });
+        return;
+      }
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const eventType = typeof body.eventType === 'string' ? body.eventType.slice(0, 40) : 'TAB_VISIT';
+      const tabName = typeof body.tabName === 'string' ? body.tabName.slice(0, 40) : null;
+      const deviceHint = typeof body.deviceHint === 'string' ? body.deviceHint.slice(0, 120) : 'Web Session';
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId.slice(0, 64) : 'web';
+      await logUserUsageEventPg({
+        eventType,
+        tabName,
+        deviceHint,
+        sessionId,
+      });
+      res.json({ ok: true });
+    } catch (error) {
+      console.error('Failed to log usage event:', error);
+      res.status(500).json({ ok: false, error: 'Unable to record usage event.' });
+    }
+  });
+
+  app.get('/api/db/status', async (_req, res) => {
+    try {
+      await ensurePostgresHydratedAndSyncedOnce();
+      const report = await getPostgresConnectivityAndUtilityReport();
+      res.json({
+        ok: true,
+        postgres: report,
+        upstoxFeedPause: getUpstoxFeedPauseState(),
+      });
+    } catch (error) {
+      console.error('Failed to query Cloud SQL status:', error);
+      res.status(500).json({ ok: false, error: 'Unable to check PostgreSQL status.' });
+    }
+  });
+
+  app.get('/api/db/failover-backup', requireOwnerAuth, async (_req: AuthRequest, res) => {
+    try {
+      await ensurePostgresHydratedAndSyncedOnce();
+      const snapshot = await exportNineFailoverBackupTablesPg(getIstDateString());
+      res.json({ ok: true, failoverBackup: snapshot });
+    } catch (error) {
+      console.error('Failed to export 9-table failover backup:', error);
+      res.status(500).json({ ok: false, error: 'Unable to prepare failover backup snapshot.' });
+    }
+  });
+
+  app.post('/api/db/cleanup-pre-today', requireOwnerAuth, async (_req: AuthRequest, res) => {
+    try {
+      await ensurePostgresHydratedAndSyncedOnce();
+      const todayIst = getIstDateString();
+      const cleaned = await cleanPreTodayRecordsPg(todayIst);
+      const report = await getPostgresConnectivityAndUtilityReport();
+      res.json({ ok: true, todayIst, cleaned, postgres: report });
+    } catch (error) {
+      console.error('Failed to clean pre-today records:', error);
+      res.status(500).json({ ok: false, error: 'Unable to clean historical records.' });
+    }
+  });
+
+  app.post('/api/db/sync', requireOwnerAuth, async (req: AuthRequest, res) => {
+    try {
+      await ensurePostgresHydratedAndSyncedOnce();
+      let ownerDbUserId: number | undefined;
+      if (req.user?.uid && req.user?.email) {
+        const syncedOwner = await upsertSsoUserPg({
+          uid: req.user.uid,
+          email: req.user.email,
+          displayName: typeof req.user.name === 'string' ? req.user.name : undefined,
+          photoUrl: typeof req.user.picture === 'string' ? req.user.picture : undefined,
+          role: 'OWNER',
+          incrementLoginCount: false,
+        });
+        ownerDbUserId = syncedOwner?.id;
+      }
+      const syncedCounts = await syncAllRuntimeStateToPostgres(ownerDbUserId);
+      const report = await getPostgresConnectivityAndUtilityReport();
+      res.json({
+        ok: true,
+        synced: syncedCounts,
+        postgres: report,
+        upstoxFeedPause: getUpstoxFeedPauseState(),
+      });
+    } catch (error) {
+      console.error('Failed to run full PostgreSQL sync:', error);
+      res.status(500).json({ ok: false, error: 'Unable to complete full database sync.' });
+    }
+  });
+
+  app.get('/api/db/inspect', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const requestedTable = String(req.query.table ?? 'orders_audit') as PostgresTableName;
+      if (!ALLOWED_POSTGRES_TABLES.includes(requestedTable)) {
+        res.status(400).json({ ok: false, error: 'Invalid table name requested.' });
+        return;
+      }
+      if (
+        (requestedTable === 'users' ||
+          requestedTable === 'sso_sessions' ||
+          requestedTable === 'broker_token_sessions') &&
+        !isOwnerToken(req.user)
+      ) {
+        res.status(403).json({
+          ok: false,
+          error: 'Owner Google SSO session required to inspect identity/session tables.',
+        });
+        return;
+      }
+      const limitRaw = Number(req.query.limit ?? 15);
+      const safeLimit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(50, Math.round(limitRaw))) : 15;
+      const preview = await inspectPostgresTablePreview(requestedTable, safeLimit);
+      res.json({ ok: true, ...preview });
+    } catch (error) {
+      console.error('Failed to inspect PostgreSQL table:', error);
+      res.status(500).json({ ok: false, error: 'Unable to inspect database table.' });
+    }
+  });
+
+  app.get('/api/db/export', requireOwnerAuth, async (_req: AuthRequest, res) => {
+    try {
+      await ensurePostgresHydratedAndSyncedOnce();
+      const snapshot = await exportAllPostgresSnapshot();
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="pulseoptimus-postgres-backup-${getIstDateString()}.json"`
+      );
+      res.json(snapshot);
+    } catch (error) {
+      console.error('Failed to export PostgreSQL snapshot:', error);
+      res.status(500).json({ ok: false, error: 'Unable to export database snapshot.' });
+    }
   });
 
   // --- Shared Health Check ---
@@ -513,11 +1082,11 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/v2/broker/upstox/request-token', async (req, res) => {
-    const force = Boolean(req.body?.force);
-    const result = await tokenLifecycle.requestDailyTokenApproval('MANUAL', { force });
-    res.status(result.ok ? 200 : 400).json({
-      ...result,
+  app.post('/api/v2/broker/upstox/request-token', (_req, res) => {
+    res.status(403).json({
+      ok: false,
+      readOnlyLocked: true,
+      message: SETTINGS_READ_ONLY_MESSAGE,
       lifecycle: tokenLifecycle.getStatus(),
     });
   });
@@ -547,69 +1116,214 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // --- Live Risk & Mode Settings API ---
+  // --- Live Risk & Mode Settings API (Strictly Read-Only Locked for Multi-Device Safety) ---
   app.get('/api/settings', (_req, res) => {
     res.json({
       ok: true,
+      readOnlyLocked: true,
       settings: executionEngine.getRiskSettings(),
       upstoxLifecycle: tokenLifecycle.getStatus(),
       secretsConfigured: getSecretsPresence(),
     });
   });
 
-  app.post('/api/settings', async (req, res) => {
-    const b = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    const rawMode =
-      typeof b.executionMode === 'string' ? b.executionMode.trim().toUpperCase() : undefined;
-    if (rawMode !== undefined && rawMode !== 'PAPER' && rawMode !== 'SEMI_AUTO' && rawMode !== 'LIVE') {
-      res.status(400).json({
-        ok: false,
-        message: 'EXECUTION_MODE must be PAPER, SEMI_AUTO, or LIVE.',
-        settings: executionEngine.getRiskSettings(),
-      });
+  app.post('/api/settings', (_req, res) => {
+    res.status(403).json({
+      ok: false,
+      readOnlyLocked: true,
+      message: SETTINGS_READ_ONLY_MESSAGE,
+      settings: executionEngine.getRiskSettings(),
+      upstoxLifecycle: tokenLifecycle.getStatus(),
+      secretsConfigured: getSecretsPresence(),
+    });
+  });
+
+  // --- Verified Google SSO Cloud Vault Backup & Bi-Directional Hydration Bridge ---
+  app.get('/api/state/cloud-backup', async (req, res) => {
+    const auth = await verifyFirebaseSsoBearer(req.headers.authorization);
+    if (!auth.ok) {
+      res.status(401).json({ ok: false, error: auth.error });
+      return;
+    }
+    if (!auth.isOwner) {
+      res.status(403).json({ ok: false, error: 'Read-only viewer session; owner SSO required for vault backup.' });
+      return;
+    }
+    const todayIst = getIstDateString();
+    const ledger = executionEngine.exportDailyLedgerSnapshot(todayIst);
+    const persistence = astraqStateStore.getTelemetry(activeBrainModel.version);
+    res.json({
+      ok: true,
+      generatedAtIso: new Date().toISOString(),
+      modelMeta: {
+        modelId: activeBrainModel.modelId,
+        version: activeBrainModel.version,
+        specialistBWeights: activeBrainModel.specialistB.weights,
+        specialistBBias: activeBrainModel.specialistB.bias,
+        specialistBSamples: activeBrainModel.specialistB.totalMicrostructureSamples,
+        specialistBBlendWeight: activeBrainModel.specialistB.activeBlendWeight,
+        plattA: activeBrainModel.platt.a,
+        plattB: activeBrainModel.platt.b,
+        oosProfitFactor: activeBrainModel.guardrail.oosProfitFactor,
+        oosRocAuc: activeBrainModel.guardrail.oosRocAuc,
+        oosBrierScore: activeBrainModel.guardrail.oosBrierScore,
+        lastAutoTrainIstDate: eodMetaState.lastAutoTrainIstDate,
+        lastMlTrainIso: eodMetaState.lastMlTrainIso,
+        lastMlTrainOutcome: eodMetaState.lastMlTrainOutcome,
+        latestGeminiReflection: eodMetaState.latestGeminiReflection,
+        predictionFingerprint: persistence.selfTest?.predictionFingerprint ?? null,
+      },
+      liveSamples: liveMicroSamplesRef.slice(-200),
+      dailyLedger: ledger,
+      decisionEvents: autonomousDaemon.getDecisionEventsSnapshot().slice(0, 30),
+      marketArchives: marketRecorder.exportArchivesForCloud(5),
+      readinessState: readinessTracker.exportPersistedState(),
+    });
+  });
+
+  app.post('/api/state/cloud-hydrate', async (req, res) => {
+    const auth = await verifyFirebaseSsoBearer(req.headers.authorization);
+    if (!auth.ok) {
+      res.status(401).json({ ok: false, error: auth.error });
+      return;
+    }
+    if (!auth.isOwner) {
+      res.status(403).json({ ok: false, error: 'Read-only viewer session; owner SSO required for vault hydration.' });
       return;
     }
 
-    const prevMode = executionEngine.getExecutionMode();
-    const prevBrokerDispatch = executionEngine.isLiveBrokerDispatchEnabled();
-    const result = executionEngine.updateRiskSettings({
-      executionMode: rawMode as ExecutionMode | undefined,
-      paperMode: typeof b.paperMode === 'boolean' ? b.paperMode : undefined,
-      confirmNonPaper: Boolean(b.confirmNonPaper),
-      liveBrokerDispatchEnabled:
-        typeof b.liveBrokerDispatchEnabled === 'boolean' ? b.liveBrokerDispatchEnabled : undefined,
-      confirmBrokerDispatch: Boolean(b.confirmBrokerDispatch),
-      defaultCapitalInr: b.defaultCapitalInr !== undefined ? Number(b.defaultCapitalInr) : undefined,
-      riskPerTradePct: b.riskPerTradePct !== undefined ? Number(b.riskPerTradePct) : undefined,
-      maxDailyLossPct: b.maxDailyLossPct !== undefined ? Number(b.maxDailyLossPct) : undefined,
-      maxConsecutiveSl: b.maxConsecutiveSl !== undefined ? Number(b.maxConsecutiveSl) : undefined,
-    });
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const todayIst = getIstDateString();
+    let mergedAudits = 0;
+    let mergedSamples = 0;
+    let mergedEvents = 0;
+    let mergedArchiveBars = 0;
+    let mergedReadiness = false;
+    let upgradedModelVersion = activeBrainModel.version;
 
-    if (result.ok) {
-      if (
-        result.settings.executionMode !== prevMode ||
-        result.settings.liveBrokerDispatchEnabled !== prevBrokerDispatch
-      ) {
-        autonomousDaemon.recordModeSwitch(
-          result.settings.executionMode,
-          result.settings.liveBrokerDispatchEnabled
-        );
-        const liveToken = tokenLifecycle.getActiveToken();
-        if (
-          result.settings.executionMode !== 'PAPER' &&
-          liveToken &&
-          wsFeed.getStatus().mode !== 'LIVE_UPSTOX_V3'
-        ) {
-          await wsFeed.connectLiveUpstoxV3(liveToken);
-        }
-      }
-      autonomousDaemon.recordSystemEvent('Risk & Mode Settings Updated', result.message);
+    // 1. Merge Daily Ledger & Execution Audits
+    if (body.dailyLedger && typeof body.dailyLedger === 'object') {
+      const dl = body.dailyLedger as {
+        dateIst?: string;
+        audits?: ReturnType<typeof executionEngine.getAuditRecords>;
+        dailyCounters?: Record<string, unknown>;
+      };
+      const merged = executionEngine.mergeCloudDailyLedger({
+        dateIst: typeof dl.dateIst === 'string' ? dl.dateIst : undefined,
+        audits: Array.isArray(dl.audits) ? dl.audits : undefined,
+        dailyCounters: dl.dailyCounters as Parameters<typeof executionEngine.mergeCloudDailyLedger>[0]['dailyCounters'],
+        todayIst,
+      });
+      mergedAudits = merged.mergedAudits;
     }
 
-    res.status(result.ok ? 200 : 400).json({
-      ...result,
-      upstoxLifecycle: tokenLifecycle.getStatus(),
-      secretsConfigured: getSecretsPresence(),
+    // 2. Merge Specialist B Live Samples
+    if (Array.isArray(body.liveSamples)) {
+      mergedSamples = autonomousDaemon.mergeCloudLiveSamples(
+        body.liveSamples as LiveMicroSampleRecord[]
+      );
+    }
+
+    // 3. Merge Decision Events
+    if (Array.isArray(body.decisionEvents)) {
+      mergedEvents = autonomousDaemon.mergeDecisionEvents(
+        body.decisionEvents as Parameters<typeof autonomousDaemon.mergeDecisionEvents>[0]
+      );
+    }
+
+    // 4. Merge 5-Minute Market Option-Chain Archives
+    if (Array.isArray(body.marketArchives)) {
+      const archRes = marketRecorder.mergeCloudArchives(
+        body.marketArchives as Parameters<typeof marketRecorder.mergeCloudArchives>[0]
+      );
+      mergedArchiveBars = archRes.mergedBars;
+      if (archRes.mergedBars > 0) {
+        latestReplayReport = runRealOptionChainReplay({
+          archives: marketRecorder.getAllArchivesChronological(),
+          lots: 1,
+        });
+      }
+    }
+
+    // 5. Merge Readiness Tracker State
+    if (body.readinessState && typeof body.readinessState === 'object') {
+      mergedReadiness = readinessTracker.mergeCloudState(
+        body.readinessState as Parameters<typeof readinessTracker.mergeCloudState>[0]
+      );
+    }
+
+    // 6. Monotonically restore higher-version Champion Model if cloud metadata indicates container cold-booted behind
+    if (body.modelMeta && typeof body.modelMeta === 'object') {
+      const mm = body.modelMeta as {
+        version?: number;
+        lastAutoTrainIstDate?: string | null;
+        lastMlTrainIso?: string | null;
+        lastMlTrainOutcome?: string | null;
+        latestGeminiReflection?: string | null;
+      };
+      const cloudVer = typeof mm.version === 'number' && Number.isInteger(mm.version) ? mm.version : 0;
+      if (cloudVer > activeBrainModel.version && cloudVer <= 1000) {
+        const rebuilt = trainTwoSpecialistBrainV2({
+          corpus: corpusV2,
+          liveMicrostructureSamples: liveMicroSamplesRef,
+          version: cloudVer,
+        });
+        if (validateBrainModelStructure(rebuilt).valid) {
+          rebuilt.guardrail = {
+            ...rebuilt.guardrail,
+            lastRunIstDate: mm.lastAutoTrainIstDate ?? todayIst,
+            promoted: true,
+            rolledBack: false,
+            championVersion: cloudVer,
+            challengerVersion: cloudVer,
+          };
+          commitAndPersistActiveModel(rebuilt, {
+            lastAutoTrainIstDate: mm.lastAutoTrainIstDate ?? eodMetaState.lastAutoTrainIstDate,
+            lastMlTrainIso: mm.lastMlTrainIso ?? eodMetaState.lastMlTrainIso,
+            lastMlTrainOutcome:
+              mm.lastMlTrainOutcome ??
+              `Restored AstraQ Champion v${cloudVer} from Google SSO Cloud Vault`,
+            latestGeminiReflection: mm.latestGeminiReflection ?? eodMetaState.latestGeminiReflection,
+          });
+          upgradedModelVersion = rebuilt.version;
+        }
+      }
+    }
+
+    astraqStateStore.markCloudVaultSynced(
+      mergedAudits > 0 || mergedSamples > 0 || mergedArchiveBars > 0 || upgradedModelVersion > 10
+        ? 'RESTORED'
+        : 'PERSISTED'
+    );
+    livePulseWsRef?.broadcastNow('PULSE_UPDATE');
+
+    res.json({
+      ok: true,
+      hydrated: {
+        mergedAudits,
+        mergedSamples,
+        mergedEvents,
+        mergedArchiveBars,
+        mergedReadiness,
+        activeModelVersion: upgradedModelVersion,
+      },
+      persistence: astraqStateStore.getTelemetry(activeBrainModel.version),
+    });
+  });
+
+  app.post('/api/state/cloud-sync-ack', async (req, res) => {
+    const auth = await verifyFirebaseSsoBearer(req.headers.authorization);
+    if (!auth.ok) {
+      res.status(401).json({ ok: false, error: auth.error });
+      return;
+    }
+    if (auth.isOwner) {
+      astraqStateStore.markCloudVaultSynced('PERSISTED');
+    }
+    res.json({
+      ok: true,
+      role: auth.isOwner ? 'OWNER' : 'VIEWER',
+      persistence: astraqStateStore.getTelemetry(activeBrainModel.version),
     });
   });
 
@@ -631,46 +1345,50 @@ async function startServer(): Promise<void> {
     return { forensicSl: cachedForensicSl, regimeStats: cachedRegimeStats };
   };
 
-  // --- Lightweight High-Frequency Live Pulse Endpoint (used by 2s UI polling) ---
+  const buildLivePulsePayload = () => {
+    const execution = executionEngine.getExecutionAuditSummary();
+    const { regimeStats } = getCachedAnalytics(execution.audits);
+    return {
+      autonomous: autonomousDaemon.getStatus(),
+      settings: executionEngine.getRiskSettings(),
+      upstoxLifecycle: tokenLifecycle.getStatus(),
+      secretsConfigured: getSecretsPresence(),
+      wsFeed: wsFeed.getStatus(),
+      tickBook: wsFeed.getAllTicks(),
+      execution,
+      regimeStats,
+      recorder: marketRecorder.getRecorderSummary(),
+      mlLive: {
+        modelId: activeBrainModel.modelId,
+        version: activeBrainModel.version,
+        specialistB: activeBrainModel.specialistB,
+        guardrail: activeBrainModel.guardrail,
+        persistence: astraqStateStore.getTelemetry(activeBrainModel.version),
+      },
+      replaySummary: {
+        daysReplayed: latestReplayReport.daysReplayed,
+        tradesTaken: latestReplayReport.tradesTaken,
+        winRatePct: latestReplayReport.winRatePct,
+        netProfitFactor: latestReplayReport.netProfitFactor,
+        totalNetPnlInr: latestReplayReport.totalNetPnlInr,
+        totalChargesInr: latestReplayReport.totalChargesInr,
+      },
+      readinessBadge: (() => {
+        const rs = readinessTracker.getStatus();
+        return {
+          overallCompletionPct: rs.overallCompletionPct,
+          remainingPct: rs.remainingPct,
+          goalReached: rs.goalReached,
+          pendingEodEmailIstDate: rs.pendingEodEmailIstDate,
+        };
+      })(),
+    };
+  };
+
+  // --- Lightweight High-Frequency Live Pulse Endpoint (fallback if browser WebSocket /ws/v3 disconnects) ---
   app.get('/api/v3/live-pulse', (_req, res) => {
     try {
-      const execution = executionEngine.getExecutionAuditSummary();
-      const { regimeStats } = getCachedAnalytics(execution.audits);
-      res.json({
-        autonomous: autonomousDaemon.getStatus(),
-        settings: executionEngine.getRiskSettings(),
-        upstoxLifecycle: tokenLifecycle.getStatus(),
-        secretsConfigured: getSecretsPresence(),
-        wsFeed: wsFeed.getStatus(),
-        tickBook: wsFeed.getAllTicks(),
-        execution,
-        regimeStats,
-        recorder: marketRecorder.getRecorderSummary(),
-        mlLive: {
-          modelId: activeBrainModel.modelId,
-          version: activeBrainModel.version,
-          specialistB: activeBrainModel.specialistB,
-          guardrail: activeBrainModel.guardrail,
-          persistence: astraqStateStore.getTelemetry(activeBrainModel.version),
-        },
-        replaySummary: {
-          daysReplayed: latestReplayReport.daysReplayed,
-          tradesTaken: latestReplayReport.tradesTaken,
-          winRatePct: latestReplayReport.winRatePct,
-          netProfitFactor: latestReplayReport.netProfitFactor,
-          totalNetPnlInr: latestReplayReport.totalNetPnlInr,
-          totalChargesInr: latestReplayReport.totalChargesInr,
-        },
-        readinessBadge: (() => {
-          const rs = readinessTracker.getStatus();
-          return {
-            overallCompletionPct: rs.overallCompletionPct,
-            remainingPct: rs.remainingPct,
-            goalReached: rs.goalReached,
-            pendingEodEmailIstDate: rs.pendingEodEmailIstDate,
-          };
-        })(),
-      });
+      res.json(buildLivePulsePayload());
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to build live pulse' });
     }
@@ -679,6 +1397,7 @@ async function startServer(): Promise<void> {
   // --- PulseOptimus_Gemini_v3 Unified Overview (full initial hydration) ---
   app.get('/api/v3/overview', async (_req, res) => {
     try {
+      void ensurePostgresHydratedAndSyncedOnce();
       const execution = executionEngine.getExecutionAuditSummary();
       const wsStatus = wsFeed.getStatus();
       const recorder = marketRecorder.getRecorderSummary();
@@ -744,31 +1463,13 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/execution/mode', async (req, res) => {
-    const mode = String(req.body?.mode ?? '').toUpperCase() as ExecutionMode;
-    const confirmNonPaper = Boolean(req.body?.confirmNonPaper);
-    const enableBrokerDispatch =
-      typeof req.body?.enableBrokerDispatch === 'boolean'
-        ? req.body.enableBrokerDispatch
-        : false;
-    const confirmBrokerDispatch = Boolean(req.body?.confirmBrokerDispatch);
-    if (mode !== 'PAPER' && mode !== 'SEMI_AUTO' && mode !== 'LIVE') {
-      res.status(400).json({ error: 'Invalid execution mode. Must be PAPER, SEMI_AUTO, or LIVE.' });
-      return;
-    }
-    const result = executionEngine.setExecutionMode(mode, confirmNonPaper, {
-      enableBrokerDispatch,
-      confirmBrokerDispatch,
-    });
-    if (result.ok) {
-      autonomousDaemon.recordModeSwitch(mode, result.liveBrokerDispatchEnabled);
-      const activeToken = tokenLifecycle.getActiveToken();
-      if (mode !== 'PAPER' && activeToken && wsFeed.getStatus().mode !== 'LIVE_UPSTOX_V3') {
-        await wsFeed.connectLiveUpstoxV3(activeToken);
-      }
-    }
-    res.status(result.ok ? 200 : 400).json({
-      ...result,
+  app.post('/api/execution/mode', (_req, res) => {
+    res.status(403).json({
+      ok: false,
+      readOnlyLocked: true,
+      mode: executionEngine.getExecutionMode(),
+      liveBrokerDispatchEnabled: executionEngine.isLiveBrokerDispatchEnabled(),
+      message: SETTINGS_READ_ONLY_MESSAGE,
       upstoxTokenConfigured: tokenLifecycle.hasActiveToken() || hasConfiguredUpstoxToken(),
     });
   });
@@ -869,12 +1570,21 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/execution/kill-switch/reset', (_req, res) => {
-    res.json({ killSwitch: executionEngine.resetKillSwitch() });
+    res.status(403).json({
+      ok: false,
+      readOnlyLocked: true,
+      message: SETTINGS_READ_ONLY_MESSAGE,
+      killSwitch: executionEngine.getKillSwitchState(),
+    });
   });
 
-  app.post('/api/execution/kill-switch/trip', (req, res) => {
-    const reason = String(req.body?.reason ?? 'Operator manual emergency kill-switch engagement.').slice(0, 180);
-    res.json({ killSwitch: executionEngine.triggerManualKillSwitch(reason) });
+  app.post('/api/execution/kill-switch/trip', (_req, res) => {
+    res.status(403).json({
+      ok: false,
+      readOnlyLocked: true,
+      message: SETTINGS_READ_ONLY_MESSAGE,
+      killSwitch: executionEngine.getKillSwitchState(),
+    });
   });
 
   app.post('/api/execution/ws/simulate-stale', (_req, res) => {
@@ -1418,17 +2128,12 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/readiness/config', (req, res) => {
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    const result = readinessTracker.updateConfig({
-      recipientEmail: typeof body.recipientEmail === 'string' ? body.recipientEmail : undefined,
-      autoScheduleEnabled:
-        typeof body.autoScheduleEnabled === 'boolean' ? body.autoScheduleEnabled : undefined,
-    });
-    res.status(result.ok ? 200 : 400).json({
-      ok: result.ok,
-      message: result.message,
-      readiness: result.status,
+  app.post('/api/readiness/config', (_req, res) => {
+    res.status(403).json({
+      ok: false,
+      readOnlyLocked: true,
+      message: SETTINGS_READ_ONLY_MESSAGE,
+      readiness: readinessTracker.getStatus(),
     });
   });
 
@@ -1567,9 +2272,22 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // 3. Create HTTP Server + Attach PulseOptimus Live Cockpit WebSocket Server
+  // 3. Create HTTP Server + Attach Both WebSocket Servers (/ws and /ws/v3) via Unified Upgrade Router
   const server = http.createServer(app);
-  const wsServer = new CockpitWsServer(server, orchestrator);
+  const wsServer = new CockpitWsServer(orchestrator);
+  const livePulseWs = new LivePulseWsServer(buildLivePulsePayload);
+  livePulseWsRef = livePulseWs;
+
+  server.on('upgrade', (request, socket, head) => {
+    const pathname = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`).pathname;
+    if (pathname === '/ws/v3') {
+      livePulseWs.handleUpgrade(request, socket, head);
+    } else if (pathname === '/ws') {
+      wsServer.handleUpgrade(request, socket, head);
+    } else {
+      socket.destroy();
+    }
+  });
 
   // 4. Mount Vite dev middlewares (or production dist bundle)
   if (!IS_PROD) {
@@ -1596,7 +2314,7 @@ async function startServer(): Promise<void> {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(
-      `[PulseOptimus_Gemini_v3] Listening on http://0.0.0.0:${PORT} | Mode=${executionEngine.getExecutionMode()} | EngineReady=${Boolean(engine)}`
+      `[PulseOptimus_Gemini_v3] Listening on http://0.0.0.0:${PORT} | Mode=${executionEngine.getExecutionMode()} | SettingsLocked=READ_ONLY | WS=/ws/v3 | EngineReady=${Boolean(engine)}`
     );
   });
 
@@ -1605,6 +2323,7 @@ async function startServer(): Promise<void> {
     tokenLifecycle.stop();
     autonomousDaemon.stop();
     wsFeed.dispose();
+    await livePulseWs.close();
     await wsServer.close();
     await orchestrator.close();
     server.close();

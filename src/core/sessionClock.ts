@@ -66,6 +66,42 @@ export const MCX_SESSION_MILESTONES = {
   winterCloseIst: '23:55', // US Standard Time (winter)
 } as const;
 
+export const UPSTOX_FEED_WINDOW_IST = {
+  resumeStartIst: '08:30',
+  pauseStartIst: '15:50',
+} as const;
+
+/**
+ * Official NSE Equity & F&O Trading Holidays (IST YYYY-MM-DD) for 2026–2027.
+ * Upstox WebSocket & REST polling stay cleanly paused on all NSE holidays and weekends.
+ */
+export const NSE_HOLIDAYS_IST: ReadonlySet<string> = new Set([
+  // 2026 NSE Holidays
+  '2026-01-26', // Republic Day
+  '2026-03-03', // Holi
+  '2026-03-26', // Shri Ram Navami
+  '2026-03-31', // Shri Mahavir Jayanti
+  '2026-04-03', // Good Friday
+  '2026-04-14', // Dr. Baba Saheb Ambedkar Jayanti
+  '2026-05-01', // Maharashtra Day
+  '2026-05-28', // Bakri Id
+  '2026-06-26', // Muharram
+  '2026-09-14', // Ganesh Chaturthi
+  '2026-10-02', // Mahatma Gandhi Jayanti
+  '2026-10-20', // Dussehra
+  '2026-11-10', // Diwali Balipratipada
+  '2026-11-24', // Prakash Gurpurb Sri Guru Nanak Dev
+  '2026-12-25', // Christmas
+  // 2027 NSE Holidays (major fixed & calendar dates)
+  '2027-01-26', // Republic Day
+  '2027-03-22', // Holi
+  '2027-03-26', // Good Friday
+  '2027-04-14', // Dr. Baba Saheb Ambedkar Jayanti
+  '2027-08-15', // Independence Day
+  '2027-10-02', // Mahatma Gandhi Jayanti
+  '2027-12-25', // Christmas
+]);
+
 function pad2(n: number): string {
   return n < 10 ? `0${n}` : `${n}`;
 }
@@ -166,6 +202,22 @@ export function getIstDateString(now: Date = new Date()): string {
 
 export function getIstTimeHHMM(now: Date = new Date()): string {
   return getIstParts(now).timeHHMM;
+}
+
+export function getIstTimeHHMMSS(now: Date = new Date()): string {
+  const p = getIstParts(now);
+  return `${pad2(p.hour)}:${pad2(p.minute)}:${pad2(p.second)}`;
+}
+
+/**
+ * Converts any ISO-8601 UTC timestamp string into exact Asia/Kolkata (IST, UTC+05:30)
+ * wall-clock time formatted as 'HH:mm:ss'. Returns null if the input is empty or invalid.
+ */
+export function formatIsoToIstHHMMSS(iso?: string | null): string | null {
+  if (!iso || typeof iso !== 'string') return null;
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return null;
+  return getIstTimeHHMMSS(new Date(parsed));
 }
 
 export function parseHHMMToMinutes(hhmm: string): number {
@@ -571,3 +623,93 @@ export function getActiveNseMilestone(
 
   return null;
 }
+
+export interface UpstoxFeedPauseState {
+  readonly open: boolean;
+  readonly isWeekend: boolean;
+  readonly isHoliday: boolean;
+  readonly currentDateIst: string;
+  readonly currentTimeIst: string;
+  readonly pauseWindowLabel: string;
+  readonly nextResumeIstLabel: string;
+  readonly reason: string;
+}
+
+export function isNseHoliday(
+  now: Date = new Date(),
+  holidays: ReadonlySet<string> = NSE_HOLIDAYS_IST
+): boolean {
+  const parts = getIstParts(now);
+  return holidays.has(parts.dateString);
+}
+
+/**
+ * Returns true ONLY during active Upstox stream hours:
+ * Monday–Friday (excluding NSE holidays), 08:30 IST (inclusive) to 15:50 IST (exclusive).
+ * Strictly false from 15:50 IST through 08:30 IST next trading day, weekends, and NSE holidays.
+ */
+export function isUpstoxFeedWindowOpen(
+  now: Date = new Date(),
+  holidays: ReadonlySet<string> = NSE_HOLIDAYS_IST
+): boolean {
+  if (!isTradingDay(now, holidays)) {
+    return false;
+  }
+  const mins = getIstParts(now).minutesSinceMidnight;
+  const resumeMin = parseHHMMToMinutes(UPSTOX_FEED_WINDOW_IST.resumeStartIst); // 08:30 = 510
+  const pauseMin = parseHHMMToMinutes(UPSTOX_FEED_WINDOW_IST.pauseStartIst); // 15:50 = 950
+  return mins >= resumeMin && mins < pauseMin;
+}
+
+export function getNextUpstoxResumeLabelIst(
+  now: Date = new Date(),
+  holidays: ReadonlySet<string> = NSE_HOLIDAYS_IST
+): string {
+  const parts = getIstParts(now);
+  const resumeMin = parseHHMMToMinutes(UPSTOX_FEED_WINDOW_IST.resumeStartIst);
+  if (isTradingDay(now, holidays) && parts.minutesSinceMidnight < resumeMin) {
+    return `Today ${parts.dateString} 08:30 IST`;
+  }
+  const baseUtc = parseIsoDateStrict(parts.dateString).utcMidnightMs;
+  for (let offset = 1; offset <= 10; offset += 1) {
+    const candidateIso = formatUtcDateIso(baseUtc + offset * MS_PER_DAY);
+    const candidateDate = istToUtcDate(candidateIso, '08:30');
+    if (isTradingDay(candidateDate, holidays)) {
+      return `${candidateIso} 08:30 IST`;
+    }
+  }
+  return 'Next NSE Trading Day 08:30 IST';
+}
+
+export function getUpstoxFeedPauseState(
+  now: Date = new Date(),
+  holidays: ReadonlySet<string> = NSE_HOLIDAYS_IST
+): UpstoxFeedPauseState {
+  const parts = getIstParts(now);
+  const isWeekend = parts.dayOfWeek === 0 || parts.dayOfWeek === 6;
+  const isHoliday = !isWeekend && holidays.has(parts.dateString);
+  const open = isUpstoxFeedWindowOpen(now, holidays);
+  const nextResumeIstLabel = getNextUpstoxResumeLabelIst(now, holidays);
+  const pauseWindowLabel = '15:50–08:30 IST · Weekends & NSE Holidays';
+
+  let reason = 'Active NSE stream window (08:30–15:50 IST)';
+  if (isWeekend) {
+    reason = `Weekend — Upstox WebSocket & REST paused until ${nextResumeIstLabel}`;
+  } else if (isHoliday) {
+    reason = `NSE Trading Holiday (${parts.dateString}) — Upstox paused until ${nextResumeIstLabel}`;
+  } else if (!open) {
+    reason = `After-hours pause (15:50–08:30 IST) — Upstox paused until ${nextResumeIstLabel}`;
+  }
+
+  return {
+    open,
+    isWeekend,
+    isHoliday,
+    currentDateIst: parts.dateString,
+    currentTimeIst: getIstTimeHHMMSS(now),
+    pauseWindowLabel,
+    nextResumeIstLabel,
+    reason,
+  };
+}
+

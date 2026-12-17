@@ -1,60 +1,81 @@
 {
   "entities": {
-    "MlModelVaultV2": {
-      "title": "MlModelVaultV2",
-      "description": "Serialized Two-Specialist Hybrid Brain snapshot (Specialist A GBDT <= 60 KB, Specialist B weights, Platt calibration, walk-forward metrics, and Auto-EOD guardrail state).",
+    "UserSsoProfile": {
+      "title": "UserSsoProfile",
+      "description": "Google Single Sign-On (SSO) verified account profile and session telemetry isolated strictly to the signed-in user.",
       "type": "object",
       "properties": {
-        "userId": {
+        "userId": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "displayName": { "type": "string" },
+        "photoURL": { "type": "string" },
+        "providerId": { "type": "string", "enum": ["google.com"] },
+        "role": { "type": "string", "enum": ["OWNER", "VIEWER"] },
+        "loginCount": { "type": "integer" },
+        "lastDeviceHint": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "email",
+        "displayName",
+        "providerId",
+        "role",
+        "loginCount",
+        "createdAt",
+        "lastLoginAt",
+        "updatedAt"
+      ]
+    },
+    "RuntimeStateSnapshot": {
+      "title": "RuntimeStateSnapshot",
+      "description": "Native-map persistence snapshot for AstraQ daily ledger counters, Specialist B live samples, decision events, readiness state, and Champion model metadata across restarts and devices.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "snapshotId": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "enum": ["daily_ledger", "live_samples", "decision_events", "readiness_state", "model_meta"]
         },
-        "modelId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "version": {
-          "type": "number"
-        },
-        "schemaVersion": {
-          "type": "number"
-        },
-        "serializedBytes": {
-          "type": "number"
-        },
-        "oosProfitFactor": {
-          "type": "number"
-        },
-        "oosRocAuc": {
-          "type": "number"
-        },
-        "oosBrierScore": {
-          "type": "number"
-        },
-        "specialistASummary": {
-          "type": "object"
-        },
-        "specialistBSummary": {
-          "type": "object"
-        },
-        "plattParams": {
-          "type": "object"
-        },
-        "guardrail": {
-          "type": "object"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "schemaVersion": { "type": "integer" },
+        "dateIst": { "type": "string" },
+        "itemCount": { "type": "integer" },
+        "payload": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "snapshotId",
+        "schemaVersion",
+        "dateIst",
+        "itemCount",
+        "payload",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MlModelVaultV2": {
+      "title": "MlModelVaultV2",
+      "description": "Compact Two-Specialist GBDT + Live Microstructure + Platt calibration model snapshot (< 60 KB serialized) with promotion/rollback metadata.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "modelId": { "type": "string" },
+        "version": { "type": "integer" },
+        "schemaVersion": { "type": "integer" },
+        "serializedBytes": { "type": "integer" },
+        "oosProfitFactor": { "type": "number" },
+        "oosRocAuc": { "type": "number" },
+        "oosBrierScore": { "type": "number" },
+        "specialistASummary": { "type": "object" },
+        "specialistBSummary": { "type": "object" },
+        "plattParams": { "type": "object" },
+        "guardrail": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
         "userId",
@@ -71,96 +92,46 @@
     },
     "ExecutionAuditRecord": {
       "title": "ExecutionAuditRecord",
-      "description": "Immutable institutional execution audit record capturing deterministic clientOrderId, broker/SL order IDs, signal vs fill slippage, itemized Indian F&O charges, and Gross vs Net INR P&L.",
+      "description": "Complete execution audit record capturing deterministic clientOrderId, broker & SL order IDs, signal vs fill slippage, exact statutory Indian F&O charges, exit price, and forensic notes.",
       "type": "object",
       "properties": {
-        "userId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "auditId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "clientOrderId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
-        },
-        "brokerOrderId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
-        },
-        "slOrderId": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "mode": {
-          "type": "string",
-          "enum": ["PAPER", "SEMI_AUTO", "LIVE"]
-        },
-        "dateIst": {
-          "type": "string",
-          "maxLength": 16,
-          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
-        },
-        "symbol": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 32
-        },
-        "direction": {
-          "type": "string",
-          "enum": ["BUY_CALL", "BUY_PUT"]
-        },
-        "strategyMode": {
-          "type": "string",
-          "maxLength": 32
-        },
-        "marketRegime": {
-          "type": "string",
-          "maxLength": 32
-        },
-        "strike": {
-          "type": "number"
-        },
-        "lots": {
-          "type": "number"
-        },
-        "signalPrice": {
-          "type": "number"
-        },
-        "fillPrice": {
-          "type": "number"
-        },
-        "slippagePts": {
-          "type": "number"
-        },
-        "slippagePct": {
-          "type": "number"
-        },
-        "totalChargesInr": {
-          "type": "number"
-        },
-        "grossPnlInr": {
-          "type": "number"
-        },
-        "netPnlInr": {
-          "type": "number"
-        },
-        "status": {
-          "type": "string",
-          "maxLength": 40
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "userId": { "type": "string" },
+        "auditId": { "type": "string" },
+        "clientOrderId": { "type": "string" },
+        "brokerOrderId": { "type": "string" },
+        "slOrderId": { "type": "string" },
+        "mode": { "type": "string", "enum": ["PAPER", "SEMI_AUTO", "LIVE"] },
+        "dateIst": { "type": "string" },
+        "timestampIso": { "type": "string" },
+        "startTimeIst": { "type": "string", "maxLength": 16 },
+        "exitTimestampIso": { "type": "string", "maxLength": 40 },
+        "endTimeIst": { "type": "string", "maxLength": 16 },
+        "symbol": { "type": "string" },
+        "instrumentKey": { "type": "string" },
+        "direction": { "type": "string", "enum": ["BUY_CALL", "BUY_PUT"] },
+        "optionType": { "type": "string", "enum": ["CE", "PE"] },
+        "strategyMode": { "type": "string" },
+        "marketRegime": { "type": "string" },
+        "calibratedProbPct": { "type": "number" },
+        "vixAtEntry": { "type": "number" },
+        "strike": { "type": "number" },
+        "lots": { "type": "integer" },
+        "quantity": { "type": "integer" },
+        "signalPrice": { "type": "number" },
+        "fillPrice": { "type": "number" },
+        "initialStopLoss": { "type": "number" },
+        "stopLossPrice": { "type": "number" },
+        "targetPrice": { "type": "number" },
+        "exitPrice": { "type": "number" },
+        "slippagePts": { "type": "number" },
+        "slippagePct": { "type": "number" },
+        "totalChargesInr": { "type": "number" },
+        "grossPnlInr": { "type": "number" },
+        "netPnlInr": { "type": "number" },
+        "status": { "type": "string" },
+        "forensicTag": { "type": "string" },
+        "notes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": [
         "userId",
@@ -184,50 +155,21 @@
     },
     "MarketArchiveMeta": {
       "title": "MarketArchiveMeta",
-      "description": "Daily metadata and completeness pointer for recorded 5-minute NSE option-chain snapshots (ATM ± 6 strikes).",
+      "description": "Daily 5-minute NSE option-chain archive metadata and native compact bar list for real option-chain replay backtesting.",
       "type": "object",
       "properties": {
-        "userId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "dateIst": {
-          "type": "string",
-          "maxLength": 16,
-          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
-        },
-        "barsRecorded": {
-          "type": "number"
-        },
-        "expectedBars": {
-          "type": "number"
-        },
-        "completenessPct": {
-          "type": "number"
-        },
-        "spotClose": {
-          "type": "number"
-        },
-        "avgVix": {
-          "type": "number"
-        },
-        "approxBytes": {
-          "type": "number"
-        },
-        "storageKey": {
-          "type": "string",
-          "maxLength": 160
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "userId": { "type": "string" },
+        "dateIst": { "type": "string" },
+        "barsRecorded": { "type": "integer" },
+        "expectedBars": { "type": "integer" },
+        "completenessPct": { "type": "number" },
+        "spotClose": { "type": "number" },
+        "avgVix": { "type": "number" },
+        "approxBytes": { "type": "integer" },
+        "storageKey": { "type": "string" },
+        "bars": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
         "userId",
@@ -245,55 +187,20 @@
     },
     "RegimePerformanceDoc": {
       "title": "RegimePerformanceDoc",
-      "description": "Rolling 30-day regime win rate, expectancy, SL wick-out rate, and active regime multiplier.",
+      "description": "Rolling 30-day per-regime expectancy, win rate, SL wick-out calibration, and active sizing multiplier.",
       "type": "object",
       "properties": {
-        "userId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "regimeId": {
-          "type": "string",
-          "enum": [
-            "OPENING_DRIVE",
-            "TRENDING_EXPANSION",
-            "MEAN_REVERSION",
-            "HIGH_VOL_SHOCK",
-            "LUNCH_CHOP",
-            "EXHAUSTION_REVERSAL"
-          ]
-        },
-        "rolling30dTrades": {
-          "type": "number"
-        },
-        "winRatePct": {
-          "type": "number"
-        },
-        "netExpectancyInr": {
-          "type": "number"
-        },
-        "netProfitFactor": {
-          "type": "number"
-        },
-        "slWickOutRatePct": {
-          "type": "number"
-        },
-        "activeRegimeMultiplier": {
-          "type": "number"
-        },
-        "slAtrWideningPct": {
-          "type": "number"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "userId": { "type": "string" },
+        "regimeId": { "type": "string" },
+        "rolling30dTrades": { "type": "integer" },
+        "winRatePct": { "type": "number" },
+        "netExpectancyInr": { "type": "number" },
+        "netProfitFactor": { "type": "number" },
+        "slWickOutRatePct": { "type": "number" },
+        "activeRegimeMultiplier": { "type": "number" },
+        "slAtrWideningPct": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
         "userId",
@@ -306,32 +213,109 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PostgresFailoverBackupTable": {
+      "title": "PostgresFailoverBackupTable",
+      "description": "Asynchronous failover mirror of a canonical PostgreSQL table, read automatically ONLY when PostgreSQL is unreachable.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "tableName": {
+          "type": "string",
+          "enum": [
+            "backup_users",
+            "backup_user_preferences",
+            "backup_orders_audit",
+            "backup_position_adjustments",
+            "backup_ai_decisions",
+            "backup_counterfactual_outcomes",
+            "backup_model_registry",
+            "backup_market_bars_5m",
+            "backup_user_usage_events"
+          ]
+        },
+        "dateIst": { "type": "string" },
+        "rowCount": { "type": "integer" },
+        "rows": { "type": "array" },
+        "mirroredAtIso": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "tableName",
+        "dateIst",
+        "rowCount",
+        "rows",
+        "mirroredAtIso",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
+  "auth": {
+    "providers": ["google.com"]
+  },
   "firestore": {
+    "/users/{userId}/profile/{docId}": {
+      "schema": { "$ref": "#/entities/UserSsoProfile" },
+      "description": "Google SSO verified user profile and persistent login telemetry (docId = 'sso'), strictly isolated to owner UID."
+    },
+    "/users/{userId}/runtimeSnapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/RuntimeStateSnapshot" },
+      "description": "Native-map operational state snapshots (daily_ledger, live_samples, decision_events, readiness_state, model_meta)."
+    },
     "/users/{userId}/mlModelsV2/{modelId}": {
-      "schema": {
-        "$ref": "#/entities/MlModelVaultV2"
-      },
-      "description": "User-scoped serialized Two-Specialist GBDT + Microstructure model vault snapshots."
+      "schema": { "$ref": "#/entities/MlModelVaultV2" },
+      "description": "Two-Specialist GBDT Champion/Challenger model snapshots (< 60 KB)."
     },
     "/users/{userId}/executionAudits/{auditId}": {
-      "schema": {
-        "$ref": "#/entities/ExecutionAuditRecord"
-      },
-      "description": "Immutable user-scoped order execution and net-after-charges audit logs."
+      "schema": { "$ref": "#/entities/ExecutionAuditRecord" },
+      "description": "Terminal-state locked execution audit records with full slippage, charges, exitPrice, and forensic notes."
     },
     "/users/{userId}/marketArchives/{dateIst}": {
-      "schema": {
-        "$ref": "#/entities/MarketArchiveMeta"
-      },
-      "description": "User-scoped daily metadata pointers for 5-minute NSE option-chain archives."
+      "schema": { "$ref": "#/entities/MarketArchiveMeta" },
+      "description": "Daily 5-minute option-chain archive metadata and native compact bar snapshots."
     },
     "/users/{userId}/regimeStats/{regimeId}": {
-      "schema": {
-        "$ref": "#/entities/RegimePerformanceDoc"
-      },
-      "description": "User-scoped rolling 30-day regime performance and forensic SL calibration stats."
+      "schema": { "$ref": "#/entities/RegimePerformanceDoc" },
+      "description": "Rolling 30-day per-regime expectancy and SL wick-out calibration stats."
+    },
+    "/users/{userId}/backup_users/{docId}": {
+      "schema": { "$ref": "#/entities/PostgresFailoverBackupTable" },
+      "description": "Failover mirror of PostgreSQL users table (read only if PostgreSQL is unreachable)."
+    },
+    "/users/{userId}/backup_user_preferences/{docId}": {
+      "schema": { "$ref": "#/entities/PostgresFailoverBackupTable" },
+      "description": "Failover mirror of PostgreSQL user_preferences table (read only if PostgreSQL is unreachable)."
+    },
+    "/users/{userId}/backup_orders_audit/{docId}": {
+      "schema": { "$ref": "#/entities/PostgresFailoverBackupTable" },
+      "description": "Failover mirror of PostgreSQL orders_audit table (read only if PostgreSQL is unreachable)."
+    },
+    "/users/{userId}/backup_position_adjustments/{docId}": {
+      "schema": { "$ref": "#/entities/PostgresFailoverBackupTable" },
+      "description": "Failover mirror of PostgreSQL position_adjustments table (read only if PostgreSQL is unreachable)."
+    },
+    "/users/{userId}/backup_ai_decisions/{docId}": {
+      "schema": { "$ref": "#/entities/PostgresFailoverBackupTable" },
+      "description": "Failover mirror of PostgreSQL ai_decisions table (read only if PostgreSQL is unreachable)."
+    },
+    "/users/{userId}/backup_counterfactual_outcomes/{docId}": {
+      "schema": { "$ref": "#/entities/PostgresFailoverBackupTable" },
+      "description": "Failover mirror of PostgreSQL counterfactual_outcomes table (read only if PostgreSQL is unreachable)."
+    },
+    "/users/{userId}/backup_model_registry/{docId}": {
+      "schema": { "$ref": "#/entities/PostgresFailoverBackupTable" },
+      "description": "Failover mirror of PostgreSQL model_registry table (read only if PostgreSQL is unreachable)."
+    },
+    "/users/{userId}/backup_market_bars_5m/{docId}": {
+      "schema": { "$ref": "#/entities/PostgresFailoverBackupTable" },
+      "description": "Failover mirror of PostgreSQL market_bars_5m table (read only if PostgreSQL is unreachable)."
+    },
+    "/users/{userId}/backup_user_usage_events/{docId}": {
+      "schema": { "$ref": "#/entities/PostgresFailoverBackupTable" },
+      "description": "Failover mirror of PostgreSQL user_usage_events table (read only if PostgreSQL is unreachable)."
     }
   }
 }

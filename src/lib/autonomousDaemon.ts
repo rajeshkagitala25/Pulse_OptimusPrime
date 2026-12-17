@@ -22,7 +22,18 @@
 
 import { CORE_INDEX_SPECS } from '../core/instrumentMaster.ts';
 import { TOP_10_NSE_STOCK_SPECS } from '../core/stockUniverse.ts';
-import { getIstDateString, getIstTimeHHMM, isTradingDay } from '../core/sessionClock.ts';
+import {
+  formatIsoToIstHHMMSS,
+  getIstDateString,
+  getIstTimeHHMM,
+  getIstTimeHHMMSS,
+  isTradingDay,
+  isUpstoxFeedWindowOpen,
+} from '../core/sessionClock.ts';
+import type {
+  AiDecisionLogInput,
+  CounterfactualOutcomeInput,
+} from '../db/postgresRepository.ts';
 import type { MultiAssetSpec } from '../core/v2Types.ts';
 import { extractFeatureVector35 } from './historicalMlCorpus.ts';
 import {
@@ -124,8 +135,10 @@ export interface TrackedOrderExecution {
   stageStep: 1 | 2 | 3 | 4; // 1=Signal, 2=Filled, 3=SL Armed, 4=Trailing/Closed
   statusLabel: string;
   isOpen: boolean;
+  signalPrice: number;
   entryPrice: number;
   liveLtp: number;
+  initialStopLoss: number | null;
   stopLossPrice: number | null;
   targetPrice: number | null;
   exitPrice: number | null;
@@ -136,6 +149,9 @@ export interface TrackedOrderExecution {
   brokerOrderId: string;
   slOrderId: string | null;
   timeIst: string;
+  startTimeIst: string;
+  endTimeIst: string | null;
+  durationLabel: string;
   notes: string;
 }
 
@@ -253,7 +269,12 @@ export interface AutonomousDaemonDeps {
     lastMlTrainOutcome: string | null;
     latestGeminiReflection: string | null;
   }) => void;
+  seedDecisionEvents?: AutonomousDecisionEvent[];
+  onDecisionEventsChanged?: (events: AutonomousDecisionEvent[]) => void;
   onEodReportReady?: (summary: string) => Promise<void> | void;
+  onAiDecisionEvaluated?: (decision: AiDecisionLogInput) => Promise<number | null>;
+  onCounterfactualOutcome?: (outcome: CounterfactualOutcomeInput) => Promise<void>;
+  onEnsurePostgresReady?: () => Promise<void>;
 }
 
 const MAX_CONCURRENT_POSITIONS = 6; // NIFTY + BANKNIFTY + SENSEX + up to 3 uncorrelated Top 10 stocks simultaneously
@@ -343,10 +364,29 @@ export class AutonomousRuntimeDaemon {
   private trainInFlight = false;
 
   private readonly livePriceHistory = new Map<string, number[]>();
+  private readonly lastDecisionLoggedSlot = new Map<string, string>();
+  private readonly pendingCounterfactuals = new Map<
+    string,
+    {
+      decisionId: string;
+      dateIst: string;
+      symbol: string;
+      optionInstrumentKey: string;
+      vetoEntryPrice: number;
+      createdAtMs: number;
+      priceAfter5m: number | null;
+      priceAfter15m: number | null;
+      priceAfter30m: number | null;
+    }
+  >();
+  private pgDaemonInitTriggered = false;
 
   constructor(deps: AutonomousDaemonDeps) {
     this.deps = deps;
     this.liveMicroSamples = [...deps.seedLiveMicroSamples];
+    if (Array.isArray(deps.seedDecisionEvents) && deps.seedDecisionEvents.length > 0) {
+      this.events.push(...deps.seedDecisionEvents.slice(0, 30));
+    }
     const activeModel = deps.getActiveModel();
     const persisted = deps.initialPersistenceState;
     this.lastAutoTrainIstDate = persisted?.lastAutoTrainIstDate ?? activeModel.guardrail.lastRunIstDate ?? null;
@@ -361,6 +401,52 @@ export class AutonomousRuntimeDaemon {
         this.deps.getAccessToken?.() ?? (process.env.UPSTOX_ACCESS_TOKEN?.trim() || null),
       onUnauthorized401: this.deps.onUnauthorized401,
     });
+  }
+
+  getDecisionEventsSnapshot(): AutonomousDecisionEvent[] {
+    return [...this.events];
+  }
+
+  mergeDecisionEvents(incoming: AutonomousDecisionEvent[]): number {
+    if (!Array.isArray(incoming) || incoming.length === 0) return 0;
+    const seen = new Set(this.events.map((e) => e.id));
+    let added = 0;
+    for (const ev of incoming.slice(0, 30)) {
+      if (!ev || typeof ev.id !== 'string' || typeof ev.summary !== 'string' || seen.has(ev.id)) {
+        continue;
+      }
+      this.events.push(ev);
+      seen.add(ev.id);
+      added += 1;
+    }
+    if (added > 0) {
+      this.events.sort((a, b) => (Date.parse(b.timestampIso) || 0) - (Date.parse(a.timestampIso) || 0));
+      if (this.events.length > 30) this.events.length = 30;
+      this.deps.onDecisionEventsChanged?.([...this.events]);
+    }
+    return added;
+  }
+
+  mergeCloudLiveSamples(
+    incoming: Array<{ x35: number[]; y: 0 | 1; kind: 'LIVE_TRADE' | 'SHADOW_VETO' }>
+  ): number {
+    if (!Array.isArray(incoming) || incoming.length <= this.liveMicroSamples.length) return 0;
+    const extra = incoming.slice(this.liveMicroSamples.length);
+    let added = 0;
+    for (const s of extra) {
+      if (s && Array.isArray(s.x35) && s.x35.length === 35 && (s.y === 0 || s.y === 1)) {
+        this.liveMicroSamples.push({
+          x35: s.x35.map((v) => (Number.isFinite(v) ? v : 0)),
+          y: s.y,
+          kind: s.kind === 'SHADOW_VETO' ? 'SHADOW_VETO' : 'LIVE_TRADE',
+        });
+        added += 1;
+      }
+    }
+    if (added > 0) {
+      this.deps.onLiveSamplesChanged?.([...this.liveMicroSamples]);
+    }
+    return added;
   }
 
   /**
@@ -551,6 +637,16 @@ export class AutonomousRuntimeDaemon {
     for (const a of openAudits) {
       if (this.managedPositions.has(a.auditId)) continue;
       const fill = a.fillPrice;
+      const persistedSl =
+        typeof a.stopLossPrice === 'number' && Number.isFinite(a.stopLossPrice) && a.stopLossPrice > 0
+          ? a.stopLossPrice
+          : typeof a.initialStopLoss === 'number' && Number.isFinite(a.initialStopLoss) && a.initialStopLoss > 0
+          ? a.initialStopLoss
+          : round2(Math.max(0.5, fill * 0.82));
+      const persistedTarget =
+        typeof a.targetPrice === 'number' && Number.isFinite(a.targetPrice) && a.targetPrice > 0
+          ? a.targetPrice
+          : round2(fill * 1.34);
       const pos: ManagedOpenPosition = {
         auditId: a.auditId,
         symbol: a.symbol,
@@ -558,13 +654,19 @@ export class AutonomousRuntimeDaemon {
         contract: `${a.symbol} ${a.strike} ${a.optionType}`,
         instrumentKey: a.instrumentKey,
         entryPrice: fill,
-        stopLossPrice: round2(Math.max(0.5, fill * 0.82)),
-        targetPrice: round2(fill * 1.34),
-        breakevenTriggered: false,
-        profitLockTriggered: false,
+        stopLossPrice: persistedSl,
+        targetPrice: persistedTarget,
+        breakevenTriggered: persistedSl >= fill,
+        profitLockTriggered: persistedSl >= round2(fill * 1.12),
         featureVector35: new Array<number>(35).fill(0),
         openedAtMs: Date.parse(a.timestamp) || Date.now(),
       };
+      this.deps.executionEngine.syncAuditLevelsIfMissing(
+        a.auditId,
+        persistedSl,
+        persistedSl,
+        persistedTarget
+      );
       this.registerManagedPosition(pos);
       this.deps.wsFeed.subscribeOptionContract(a.instrumentKey, {
         ltp: fill,
@@ -622,6 +724,7 @@ export class AutonomousRuntimeDaemon {
     if (this.events.length > 30) {
       this.events.length = 30;
     }
+    this.deps.onDecisionEventsChanged?.([...this.events]);
   }
 
   private refreshAutoDiagnostics(): void {
@@ -930,15 +1033,82 @@ export class AutonomousRuntimeDaemon {
         isRealCandles: Boolean(realTech),
       });
 
+      // Emit structured real-stream AI decision to PostgreSQL `ai_decisions` (throttled per 5m slot per symbol or on approval)
+      const decisionSlotKey = `${spec.symbol}-${istDate}-${String(hh).padStart(2, '0')}:${String(
+        Math.floor(mm / 5) * 5
+      ).padStart(2, '0')}`;
+      const shouldLogDecision =
+        playbook.approved ||
+        ((trigger === 'HEARTBEAT' || trigger === 'CANDLE_CLOSE') &&
+          this.lastDecisionLoggedSlot.get(spec.symbol) !== decisionSlotKey);
+      const decisionId = `DEC-${spec.symbol}-${istDate}-${Date.now()}`;
+      if (shouldLogDecision) {
+        this.lastDecisionLoggedSlot.set(spec.symbol, decisionSlotKey);
+        void this.deps.onAiDecisionEvaluated?.({
+          decisionId,
+          dateIst: istDate,
+          timeIst: getIstTimeHHMMSS(now),
+          timestampIso: now.toISOString(),
+          symbol: spec.symbol,
+          assetGroup: group,
+          direction,
+          marketRegime: regime,
+          modelVersion: model.version,
+          specialistAProb: pred.specialistAProb,
+          specialistBProb: pred.specialistBProb ?? pred.specialistAProb,
+          calibratedProbPct: pred.calibratedProbPct,
+          gatesPassed,
+          geminiVerdict: playbook.approved ? 'PLAYBOOK_APPROVED' : 'PLAYBOOK_VETOED',
+          geminiRationale: playbook.reason,
+          approved: playbook.approved,
+          rejectionReason: playbook.approved ? null : playbook.reason,
+          spotPrice: baseSpot,
+          indiaVix: effectiveVix,
+          optionInstrumentKey: liveOptionQuote?.contract.instrumentKey ?? null,
+          optionLtp: liveOptionQuote?.ltp ?? null,
+          featureVectorJson: x35,
+        });
+      }
+
       if (!playbook.approved) {
         if (trigger === 'HEARTBEAT' || trigger === 'CANDLE_CLOSE') {
           this.deps.executionEngine.recordShadowVeto();
+          // Track real post-veto counterfactual outcome if we have a real live option quote
+          if (
+            shouldLogDecision &&
+            liveOptionQuote &&
+            liveOptionQuote.isLiveBrokerQuote &&
+            liveOptionQuote.ltp > 0 &&
+            this.pendingCounterfactuals.size < 40
+          ) {
+            this.pendingCounterfactuals.set(decisionId, {
+              decisionId,
+              dateIst: istDate,
+              symbol: spec.symbol,
+              optionInstrumentKey: liveOptionQuote.contract.instrumentKey,
+              vetoEntryPrice: liveOptionQuote.ltp,
+              createdAtMs: now.getTime(),
+              priceAfter5m: null,
+              priceAfter15m: null,
+              priceAfter30m: null,
+            });
+            void this.deps.onCounterfactualOutcome?.({
+              decisionIdRef: decisionId,
+              dateIst: istDate,
+              symbol: spec.symbol,
+              optionInstrumentKey: liveOptionQuote.contract.instrumentKey,
+              vetoEntryPrice: liveOptionQuote.ltp,
+              simulatedNetPnlInr: 0,
+              verdict: 'PENDING',
+            });
+          }
         }
         return;
       }
 
       // 3. On-the-Fly Parallel Execution strictly during NSE trading window with REAL live NSE_FO/BSE_FO quote
-      const withinNseEntryWindow = isTradingDay(now) && minsOfDay >= 565 && minsOfDay <= 885;
+      const withinNseEntryWindow =
+        isTradingDay(now) && isUpstoxFeedWindowOpen(now) && minsOfDay >= 565 && minsOfDay <= 885;
       if (!withinNseEntryWindow) return;
 
       // Require real broker option contract & live quote before entering (no synthetic premiums!)
@@ -994,6 +1164,14 @@ export class AutonomousRuntimeDaemon {
           const fill = orderRes.audit.fillPrice;
           const displayContract = `${spec.symbol} ${contract.strike} ${contract.optionType}`;
           const isShadow = orderRes.audit.brokerOrderId.startsWith('LIVE-SHADOW-');
+          const persistedSl =
+            typeof orderRes.audit.stopLossPrice === 'number' && orderRes.audit.stopLossPrice > 0
+              ? orderRes.audit.stopLossPrice
+              : round2(Math.max(0.5, fill - stopLossPts));
+          const persistedTarget =
+            typeof orderRes.audit.targetPrice === 'number' && orderRes.audit.targetPrice > 0
+              ? orderRes.audit.targetPrice
+              : round2(fill + targetPts);
           const pos: ManagedOpenPosition = {
             auditId: orderRes.audit.auditId,
             symbol: spec.symbol,
@@ -1001,12 +1179,12 @@ export class AutonomousRuntimeDaemon {
             contract: displayContract,
             instrumentKey: contract.instrumentKey,
             entryPrice: fill,
-            stopLossPrice: round2(Math.max(0.5, fill - stopLossPts)),
-            targetPrice: round2(fill + targetPts),
+            stopLossPrice: persistedSl,
+            targetPrice: persistedTarget,
             breakevenTriggered: false,
             profitLockTriggered: false,
             featureVector35: x35,
-            openedAtMs: Date.now(),
+            openedAtMs: Date.parse(orderRes.audit.timestamp) || Date.now(),
           };
 
           // Register in O(1) watcher index & subscribe REAL option contract to live tick stream!
@@ -1039,6 +1217,12 @@ export class AutonomousRuntimeDaemon {
    */
   private async runParallelHeartbeatSweep(): Promise<void> {
     if (!this.running) return;
+    // Trigger lazy 24x7 PostgreSQL hydration on the first daemon cycle (even with zero browsers open)
+    if (!this.pgDaemonInitTriggered && this.deps.onEnsurePostgresReady) {
+      this.pgDaemonInitTriggered = true;
+      void this.deps.onEnsurePostgresReady();
+    }
+
     const now = new Date();
     const istDate = getIstDateString(now);
     const timeIst = getIstTimeHHMM(now);
@@ -1047,17 +1231,29 @@ export class AutonomousRuntimeDaemon {
 
     if (istDate !== this.lastIstDate) {
       this.lastIstDate = istDate;
+      this.pendingCounterfactuals.clear();
+      this.lastDecisionLoggedSlot.clear();
       this.deps.executionEngine.resetKillSwitch();
-      void this.intelligence.ensureDailyMasterLoaded(true);
+      if (isUpstoxFeedWindowOpen(now)) {
+        void this.intelligence.ensureDailyMasterLoaded(true);
+      }
       this.pushEvent(
         'SAFETY',
         `IST Session Rollover (${istDate})`,
-        'Daily loss counter reset & refreshing live Upstox instrument master lot sizes.'
+        'Daily loss counter reset for new IST session.'
       );
+    }
+
+    // Outside 08:30–15:50 IST, weekends, or NSE holidays -> pause all Upstox scans cleanly
+    if (!isUpstoxFeedWindowOpen(now)) {
+      return;
     }
 
     this.cycleCount += 1;
     this.lastScanIso = now.toISOString();
+
+    // Evaluate pending real-stream post-veto counterfactuals (5m / 15m / 30m real tick checks)
+    this.evaluatePendingCounterfactuals(now.getTime());
 
     // 1. Automatic 5-Minute Option-Chain Recording (ONLY during real NSE trading window with live NIFTY quotes)
     const niftyTick = this.deps.wsFeed.getTick('NSE_INDEX|Nifty 50');
@@ -1147,7 +1343,11 @@ export class AutonomousRuntimeDaemon {
         if (!pos.breakevenTriggered && gainPct >= 14) {
           pos.breakevenTriggered = true;
           pos.stopLossPrice = round2(pos.entryPrice + 0.5);
-          await this.deps.executionEngine.modifyBrokerStopLoss(pos.auditId, pos.stopLossPrice);
+          await this.deps.executionEngine.modifyBrokerStopLoss(pos.auditId, pos.stopLossPrice, {
+            triggerSource: 'BREAKEVEN_TRAIL',
+            optionLtp: ltp,
+            reason: `Live option reached +${gainPct.toFixed(1)}% (₹${ltp}); trailed SL to breakeven ₹${pos.stopLossPrice}.`,
+          });
           this.pushEvent(
             'EXIT',
             `Trailed SL to Breakeven · ${pos.contract}`,
@@ -1158,7 +1358,11 @@ export class AutonomousRuntimeDaemon {
         if (!pos.profitLockTriggered && gainPct >= 24) {
           pos.profitLockTriggered = true;
           pos.stopLossPrice = round2(pos.entryPrice * 1.14);
-          await this.deps.executionEngine.modifyBrokerStopLoss(pos.auditId, pos.stopLossPrice);
+          await this.deps.executionEngine.modifyBrokerStopLoss(pos.auditId, pos.stopLossPrice, {
+            triggerSource: 'PROFIT_LOCK_TRAIL',
+            optionLtp: ltp,
+            reason: `Live option reached +${gainPct.toFixed(1)}% (₹${ltp}); profit-locked SL at ₹${pos.stopLossPrice}.`,
+          });
           this.pushEvent(
             'EXIT',
             `Profit Locked · ${pos.contract}`,
@@ -1174,6 +1378,64 @@ export class AutonomousRuntimeDaemon {
         }
       })
     );
+  }
+
+  private evaluatePendingCounterfactuals(nowMs: number): void {
+    if (this.pendingCounterfactuals.size === 0) return;
+    for (const [id, item] of this.pendingCounterfactuals.entries()) {
+      const elapsedMin = (nowMs - item.createdAtMs) / 60_000;
+      const tick = this.deps.wsFeed.getTick(item.optionInstrumentKey);
+      const liveLtp =
+        tick && tick.ltp > 0 && (tick.liveSource === 'LIVE_WS' || tick.liveSource === 'LIVE_REST')
+          ? round2(tick.ltp)
+          : null;
+      if (liveLtp === null) continue;
+
+      let changed = false;
+      if (elapsedMin >= 5 && item.priceAfter5m === null) {
+        item.priceAfter5m = liveLtp;
+        changed = true;
+      }
+      if (elapsedMin >= 15 && item.priceAfter15m === null) {
+        item.priceAfter15m = liveLtp;
+        changed = true;
+      }
+      if (elapsedMin >= 30 && item.priceAfter30m === null) {
+        item.priceAfter30m = liveLtp;
+        changed = true;
+      }
+
+      if (changed) {
+        const refPx = item.priceAfter30m ?? item.priceAfter15m ?? item.priceAfter5m ?? liveLtp;
+        const deltaPts = round2(refPx - item.vetoEntryPrice);
+        const simulatedNetPnlInr = round2(deltaPts * 65);
+        const verdict: CounterfactualOutcomeInput['verdict'] =
+          elapsedMin < 30
+            ? 'PENDING'
+            : simulatedNetPnlInr < -150
+            ? 'AVOIDED_LOSS'
+            : simulatedNetPnlInr > 150
+            ? 'MISSED_WINNER'
+            : 'FLAT';
+
+        void this.deps.onCounterfactualOutcome?.({
+          decisionIdRef: item.decisionId,
+          dateIst: item.dateIst,
+          symbol: item.symbol,
+          optionInstrumentKey: item.optionInstrumentKey,
+          vetoEntryPrice: item.vetoEntryPrice,
+          priceAfter5m: item.priceAfter5m,
+          priceAfter15m: item.priceAfter15m,
+          priceAfter30m: item.priceAfter30m,
+          simulatedNetPnlInr,
+          verdict,
+        });
+
+        if (elapsedMin >= 30) {
+          this.pendingCounterfactuals.delete(id);
+        }
+      }
+    }
   }
 
   private async closeManagedPosition(
@@ -1245,6 +1507,28 @@ export class AutonomousRuntimeDaemon {
     this.trainInFlight = true;
     try {
       const current = this.deps.getActiveModel();
+      const MIN_REAL_SAMPLES_FOR_RETRAIN = 30;
+      const realCount = this.liveMicroSamples.length;
+
+      // Zero-dummy-data policy: keep existing base model FROZEN until >=30 genuine real-stream samples accumulate in PostgreSQL
+      if (realCount < MIN_REAL_SAMPLES_FOR_RETRAIN) {
+        this.lastAutoTrainIstDate = istDate;
+        this.lastMlTrainIso = new Date().toISOString();
+        this.lastMlTrainOutcome = `Base model v${current.version} frozen (${realCount}/${MIN_REAL_SAMPLES_FOR_RETRAIN} real PostgreSQL stream samples collected) — zero synthetic retraining`;
+        this.deps.onEodMetadataChanged?.({
+          lastAutoTrainIstDate: this.lastAutoTrainIstDate,
+          lastMlTrainIso: this.lastMlTrainIso,
+          lastMlTrainOutcome: this.lastMlTrainOutcome,
+          latestGeminiReflection: this.latestGeminiReflection,
+        });
+        this.pushEvent(
+          'ML_TRAIN',
+          `15:31 IST AstraQ Base Model Frozen (Real Data Only)`,
+          this.lastMlTrainOutcome
+        );
+        return;
+      }
+
       const nextVersion = this.deps.getNextModelVersion
         ? this.deps.getNextModelVersion(current.version)
         : current.version + 1;
@@ -1282,7 +1566,7 @@ export class AutonomousRuntimeDaemon {
         };
         this.deps.setActiveModel(challenger);
         this.deps.setLatestWalkForward(wf);
-        this.lastMlTrainOutcome = `AstraQ Auto-Promoted Champion v${challenger.version} (Net PF ${wf.aggregateGbdt.netProfitFactor.toFixed(
+        this.lastMlTrainOutcome = `AstraQ Auto-Promoted Champion v${challenger.version} on ${realCount} real samples (Net PF ${wf.aggregateGbdt.netProfitFactor.toFixed(
           2
         )}, AUC ${wf.aggregateGbdt.rocAuc.toFixed(3)})`;
       } else {
@@ -1319,7 +1603,8 @@ export class AutonomousRuntimeDaemon {
   }
 
   private buildTrackedOrders(): TrackedOrderExecution[] {
-    const audits = this.deps.executionEngine.getAuditRecords();
+    // Today-Only UI filter: show ONLY today's IST orders in the application screen
+    const audits = this.deps.executionEngine.getTodayAuditRecords();
     return audits.slice(0, 20).map((a: ExecutionAuditRecord) => {
       const group = resolveAssetGroup(a.symbol);
       const managed = this.managedPositions.get(a.auditId);
@@ -1377,9 +1662,48 @@ export class AutonomousRuntimeDaemon {
         statusLabel = '15:15 IST Auto-Flat';
       }
 
-      const timeIst = a.timestamp.includes('T')
-        ? a.timestamp.slice(11, 16)
-        : getIstTimeHHMM();
+      const startTimeIst =
+        a.startTimeIst || formatIsoToIstHHMMSS(a.timestamp) || getIstTimeHHMMSS();
+      const endTimeIst = isOpen
+        ? null
+        : a.endTimeIst ?? (a.exitTimestamp ? formatIsoToIstHHMMSS(a.exitTimestamp) : null);
+
+      const startMs = Date.parse(a.timestamp);
+      const isAbortedOrder = a.status.startsWith('ABORTED');
+      const endMs = isOpen
+        ? Date.now()
+        : a.exitTimestamp
+        ? Date.parse(a.exitTimestamp)
+        : Number.NaN;
+      let durationLabel = isOpen ? 'Live' : isAbortedOrder ? 'Aborted' : 'Settled';
+      if (!isAbortedOrder && Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+        const totalSec = Math.floor((endMs - startMs) / 1000);
+        const hrs = Math.floor(totalSec / 3600);
+        const mins = Math.floor((totalSec % 3600) / 60);
+        const secs = totalSec % 60;
+        if (hrs > 0) {
+          durationLabel = `${hrs}h ${String(mins).padStart(2, '0')}m`;
+        } else if (mins > 0) {
+          durationLabel = `${mins}m ${String(secs).padStart(2, '0')}s`;
+        } else {
+          durationLabel = `${secs}s`;
+        }
+      }
+
+      const resolvedInitialSl =
+        typeof a.initialStopLoss === 'number' && Number.isFinite(a.initialStopLoss)
+          ? a.initialStopLoss
+          : managed?.stopLossPrice ?? null;
+      const resolvedStopLoss =
+        managed?.stopLossPrice ??
+        (typeof a.stopLossPrice === 'number' && Number.isFinite(a.stopLossPrice)
+          ? a.stopLossPrice
+          : resolvedInitialSl);
+      const resolvedTarget =
+        managed?.targetPrice ??
+        (typeof a.targetPrice === 'number' && Number.isFinite(a.targetPrice)
+          ? a.targetPrice
+          : null);
 
       return {
         auditId: a.auditId,
@@ -1399,10 +1723,12 @@ export class AutonomousRuntimeDaemon {
         stageStep,
         statusLabel,
         isOpen,
+        signalPrice: a.signalPrice,
         entryPrice: a.fillPrice,
         liveLtp,
-        stopLossPrice: managed?.stopLossPrice ?? null,
-        targetPrice: managed?.targetPrice ?? null,
+        initialStopLoss: resolvedInitialSl,
+        stopLossPrice: resolvedStopLoss,
+        targetPrice: resolvedTarget,
         exitPrice: a.exitPrice,
         slippagePct: a.slippagePct,
         chargesInr: a.chargesBreakdown.totalCharges,
@@ -1410,7 +1736,10 @@ export class AutonomousRuntimeDaemon {
         netPnlInr,
         brokerOrderId: a.brokerOrderId,
         slOrderId: a.slOrderId,
-        timeIst,
+        timeIst: startTimeIst.slice(0, 5),
+        startTimeIst,
+        endTimeIst,
+        durationLabel,
         notes: a.notes,
       };
     });
@@ -1434,7 +1763,8 @@ export class AutonomousRuntimeDaemon {
       const isLiveQuote = Boolean(
         tick && tick.ltp > 0 && (tick.liveSource === 'LIVE_WS' || tick.liveSource === 'LIVE_REST')
       );
-      const liveSpot = isLiveQuote && tick ? round2(tick.ltp) : 0;
+      const hasLastClose = Boolean(tick && tick.ltp > 0 && tick.liveSource === 'LAST_CLOSE_PG');
+      const liveSpot = (isLiveQuote || hasLastClose) && tick ? round2(tick.ltp) : 0;
       const openPos = openBySymbol.get(spec.symbol);
       const status: OrchestratorAssetQuote['status'] = openPos
         ? openPos.breakevenTriggered || openPos.profitLockTriggered

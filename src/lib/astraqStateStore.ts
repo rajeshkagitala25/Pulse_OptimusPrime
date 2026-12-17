@@ -27,11 +27,19 @@ import type {
   ShadowVetoAuditSummary,
   TwoSpecialistBrainModelV2,
 } from './hybridBrainTypes.ts';
+import {
+  saveDailyLedgerSnapshotPg,
+  saveDecisionEventsPg,
+  saveLiveSamplesPg,
+  saveModelSnapshotPg,
+} from '../db/postgresRepository.ts';
+import { isSqlConfigured } from '../db/index.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const MODEL_STATE_FILE = path.join(DATA_DIR, 'astraq-model-state.json');
 const LIVE_SAMPLES_FILE = path.join(DATA_DIR, 'astraq-live-samples.json');
 const DAILY_LEDGER_FILE = path.join(DATA_DIR, 'astraq-daily-ledger.json');
+const DECISION_EVENTS_FILE = path.join(DATA_DIR, 'astraq-decision-events.json');
 const FIREBASE_CONFIG_FILE = path.resolve(process.cwd(), 'firebase-applet-config.json');
 
 const FALLBACK_PROJECT_ID = 'gen-lang-client-0638998874';
@@ -85,6 +93,21 @@ export interface PersistedDailyLedgerState {
     shadowVetoSummary: ShadowVetoAuditSummary;
   };
   audits: ExecutionAuditRecord[];
+  updatedAtIso: string;
+}
+
+export interface PersistedDecisionEventRecord {
+  id: string;
+  timestampIso: string;
+  timeIst: string;
+  category: 'SCAN' | 'EXECUTION' | 'EXIT' | 'RECORDER' | 'ML_TRAIN' | 'MODE_SWITCH' | 'SAFETY';
+  summary: string;
+  detail: string;
+}
+
+export interface PersistedDecisionEventsState {
+  schemaVersion: 1;
+  events: PersistedDecisionEventRecord[];
   updatedAtIso: string;
 }
 
@@ -379,6 +402,7 @@ export interface BootHydrationResult {
   modelState: PersistedAstraqModelState | null;
   liveSamples: LiveMicroSampleRecord[];
   dailyLedger: PersistedDailyLedgerState | null;
+  decisionEvents: PersistedDecisionEventRecord[];
   restoredFrom: 'FIRESTORE' | 'LOCAL_DISK' | 'FRESH_BASELINE';
 }
 
@@ -405,11 +429,16 @@ export class AstraqStateStore {
 
   private ledgerSaveTimer: NodeJS.Timeout | null = null;
   private pendingLedgerPayload: PersistedDailyLedgerState | null = null;
+  private postgresWriteEnabled = false;
 
   constructor() {
     const cfg = readFirebaseConfig();
     this.projectId = cfg.projectId;
     this.databaseId = cfg.databaseId;
+  }
+
+  enablePostgresWriteThrough(): void {
+    this.postgresWriteEnabled = true;
   }
 
   getHighestPersistedVersion(): number {
@@ -422,6 +451,11 @@ export class AstraqStateStore {
 
   recordSelfTestReport(report: ModelRetentionSelfTestReport): void {
     this.latestSelfTest = report;
+  }
+
+  markCloudVaultSynced(status: 'PERSISTED' | 'RESTORED'): void {
+    this.firestoreSyncStatus = status;
+    this.firestoreLastError = null;
   }
 
   getTelemetry(currentActiveVersion: number): AstraqPersistenceTelemetry {
@@ -520,12 +554,32 @@ export class AstraqStateStore {
       this.lastLedgerSavedAtIso = dailyLedger.updatedAtIso || null;
     }
 
+    const diskEvents = safeReadJson<PersistedDecisionEventsState>(DECISION_EVENTS_FILE);
+    const decisionEvents = Array.isArray(diskEvents?.events) ? diskEvents.events.slice(0, 30) : [];
+
     return {
       modelState,
       liveSamples,
       dailyLedger,
+      decisionEvents,
       restoredFrom: this.restoredFrom,
     };
+  }
+
+  saveDecisionEvents(events: readonly PersistedDecisionEventRecord[]): boolean {
+    const trimmed = events.slice(0, 30);
+    const payload: PersistedDecisionEventsState = {
+      schemaVersion: 1,
+      events: trimmed,
+      updatedAtIso: new Date().toISOString(),
+    };
+    const okDisk = atomicWriteJson(DECISION_EVENTS_FILE, payload);
+    if (this.postgresWriteEnabled && isSqlConfigured() && trimmed.length > 0) {
+      void saveDecisionEventsPg(trimmed).catch((err) => {
+        console.error('[AstraqStateStore] PostgreSQL decision events write skipped:', err);
+      });
+    }
+    return okDisk;
   }
 
   /**
@@ -592,6 +646,11 @@ export class AstraqStateStore {
       version: String(payload.champion.version),
       updatedAtIso: nowIso,
     });
+    if (this.postgresWriteEnabled && isSqlConfigured()) {
+      void saveModelSnapshotPg(payload).catch((err) => {
+        console.error('[AstraqStateStore] PostgreSQL model snapshot write skipped:', err);
+      });
+    }
 
     return okDisk;
   }
@@ -618,6 +677,11 @@ export class AstraqStateStore {
       count: String(trimmed.length),
       updatedAtIso: nowIso,
     });
+    if (this.postgresWriteEnabled && isSqlConfigured() && trimmed.length > 0) {
+      void saveLiveSamplesPg(trimmed).catch((err) => {
+        console.error('[AstraqStateStore] PostgreSQL live samples write skipped:', err);
+      });
+    }
     return okDisk;
   }
 
@@ -650,6 +714,11 @@ export class AstraqStateStore {
           dateIst: toSync.dateIst,
           updatedAtIso: toSync.updatedAtIso,
         });
+        if (this.postgresWriteEnabled && isSqlConfigured()) {
+          void saveDailyLedgerSnapshotPg(toSync).catch((err) => {
+            console.error('[AstraqStateStore] PostgreSQL daily ledger write skipped:', err);
+          });
+        }
       }
     }, 1_500);
     this.ledgerSaveTimer.unref();

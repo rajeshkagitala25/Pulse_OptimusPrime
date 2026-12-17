@@ -232,9 +232,14 @@ export function buildCompactOptionChainSnapshot(params: {
 
 export class MarketOptionChainRecorder {
   private readonly archives = new Map<string, DailyMarketArchive>();
+  private onArchiveSaved?: (archive: DailyMarketArchive) => void;
 
   constructor() {
     this.hydrateOrSeedRecentArchives();
+  }
+
+  setArchiveChangeListener(listener: (archive: DailyMarketArchive) => void): void {
+    this.onArchiveSaved = listener;
   }
 
   private hydrateOrSeedRecentArchives(): void {
@@ -280,6 +285,7 @@ export class MarketOptionChainRecorder {
     const updated: DailyMarketArchive = { meta, bars };
     this.archives.set(bar.dateIst, updated);
     this.persistArchiveToDisk(updated);
+    this.onArchiveSaved?.(updated);
     return meta;
   }
 
@@ -297,6 +303,49 @@ export class MarketOptionChainRecorder {
     return Array.from(this.archives.values()).sort((a, b) =>
       a.meta.dateIst.localeCompare(b.meta.dateIst)
     );
+  }
+
+  exportArchivesForCloud(maxDays = 7): DailyMarketArchive[] {
+    return this.getAllArchivesChronological().slice(-maxDays);
+  }
+
+  mergeCloudArchives(archives: DailyMarketArchive[]): { mergedDays: number; mergedBars: number } {
+    let mergedDays = 0;
+    let mergedBars = 0;
+    if (!Array.isArray(archives)) return { mergedDays, mergedBars };
+
+    for (const incoming of archives.slice(0, 15)) {
+      const dateIst = incoming?.meta?.dateIst;
+      if (!dateIst || !DATE_IST_PATTERN.test(dateIst) || !Array.isArray(incoming.bars)) continue;
+      const existing = this.archives.get(dateIst);
+      const byTime = new Map<string, RecordedOptionChainBar>();
+      if (existing) {
+        for (const b of existing.bars) byTime.set(b.timeIst, b);
+      }
+      let addedForDay = 0;
+      for (const b of incoming.bars) {
+        if (!b || typeof b.timeIst !== 'string' || typeof b.spotClose !== 'number') continue;
+        if (!byTime.has(b.timeIst)) {
+          byTime.set(b.timeIst, b);
+          addedForDay += 1;
+        }
+      }
+      if (!existing || addedForDay > 0) {
+        const mergedList = Array.from(byTime.values()).sort((a, b) =>
+          a.timeIst.localeCompare(b.timeIst)
+        );
+        const updated: DailyMarketArchive = {
+          meta: computeArchiveMeta(dateIst, mergedList),
+          bars: mergedList,
+        };
+        this.archives.set(dateIst, updated);
+        this.persistArchiveToDisk(updated);
+        if (!existing) mergedDays += 1;
+        mergedBars += addedForDay;
+      }
+    }
+
+    return { mergedDays, mergedBars };
   }
 
   getRecorderSummary(): {

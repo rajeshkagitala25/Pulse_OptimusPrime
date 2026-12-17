@@ -30,6 +30,8 @@ interface OrchestratorCanvasProps {
     avgSlippagePct: number;
     grossPnlInr: number;
     totalChargesInr: number;
+    realizedNetPnlInr?: number;
+    unrealizedNetPnlInr?: number;
     netPnlInr: number;
     winRatePct: number;
   };
@@ -432,6 +434,14 @@ export const OrchestratorCanvas: React.FC<OrchestratorCanvasProps> = ({
               >
                 {formatInr(totals.netPnlInr)}
               </strong>
+              {openOrdersCount > 0 &&
+                typeof totals.realizedNetPnlInr === 'number' &&
+                typeof totals.unrealizedNetPnlInr === 'number' && (
+                  <span className="ml-1.5 text-[11px] text-slate-500">
+                    (Closed {formatInr(totals.realizedNetPnlInr)} · Open{' '}
+                    {formatInr(totals.unrealizedNetPnlInr)})
+                  </span>
+                )}
             </span>
             <span className="text-slate-700">·</span>
             <span className="text-slate-400">
@@ -626,9 +636,14 @@ export const OrchestratorCanvas: React.FC<OrchestratorCanvasProps> = ({
         className="bg-[#10141E] border border-slate-800/80 rounded-2xl overflow-hidden"
       >
         <div className="px-5 sm:px-6 py-4 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
-          <h2 className="text-base font-semibold text-white">
-            Order Execution vs Live Status
-          </h2>
+          <div>
+            <h2 className="text-base font-semibold text-white">
+              Order Execution vs Live Status
+            </h2>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Today&apos;s IST trades only · Persisted in Cloud SQL PostgreSQL
+            </p>
+          </div>
 
           <div className="flex flex-wrap items-center gap-1 bg-[#090B10] border border-slate-800 rounded-full p-1">
             {GROUP_FILTER_OPTIONS.map((opt) => {
@@ -655,10 +670,10 @@ export const OrchestratorCanvas: React.FC<OrchestratorCanvasProps> = ({
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-800/80 text-[11px] text-slate-500">
-                <th className="py-3 pl-6 pr-3 font-medium">Contract</th>
+                <th className="py-3 pl-6 pr-3 font-medium">Contract &amp; Time (IST)</th>
                 <th className="py-3 px-3 font-medium">Score</th>
                 <th className="py-3 px-3 font-medium">Execution Stage</th>
-                <th className="py-3 px-3 font-medium text-right">Entry → LTP</th>
+                <th className="py-3 px-3 font-medium text-right">Entry / Exit · SL / Target</th>
                 <th className="py-3 pl-3 pr-6 font-medium text-right">Net P&amp;L</th>
               </tr>
             </thead>
@@ -666,7 +681,7 @@ export const OrchestratorCanvas: React.FC<OrchestratorCanvasProps> = ({
               {filteredOrders.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-10 text-center text-slate-500">
-                    No live orders yet. Parallel workers evaluate real Upstox setups during NSE hours (09:25–14:45 IST).
+                    No live orders today yet. Parallel workers evaluate real Upstox setups during NSE hours (09:25–14:45 IST).
                   </td>
                 </tr>
               ) : (
@@ -674,6 +689,13 @@ export const OrchestratorCanvas: React.FC<OrchestratorCanvasProps> = ({
                   const isExpanded = expandedOrderId === order.auditId;
                   const statusTone = getStatusTextTone(order);
                   const currentOrExit = order.exitPrice ?? order.liveLtp;
+                  const startIst = order.startTimeIst || order.timeIst;
+                  const endIst = order.endTimeIst;
+                  const hasEntryFill = order.entryPrice > 0;
+                  const slTrailed =
+                    order.initialStopLoss !== null &&
+                    order.stopLossPrice !== null &&
+                    Math.abs(order.stopLossPrice - order.initialStopLoss) >= 0.05;
 
                   return (
                     <React.Fragment key={order.auditId}>
@@ -695,9 +717,27 @@ export const OrchestratorCanvas: React.FC<OrchestratorCanvasProps> = ({
                             <div>
                               <div className="font-semibold text-white font-mono-num">
                                 {order.contract}
+                                <span className="text-[11px] font-normal text-slate-400 ml-2">
+                                  {order.lots}L ({order.quantity})
+                                </span>
                               </div>
-                              <div className="text-[11px] text-slate-500 mt-0.5">
-                                {order.lots}L ({order.quantity}) · {order.timeIst}
+                              <div className="text-[11px] text-slate-400 font-mono-num mt-0.5">
+                                {order.isOpen ? (
+                                  <>
+                                    Start <span className="text-slate-200">{startIst}</span> IST
+                                    <span className="text-slate-600"> · </span>
+                                    <span className="text-blue-400">Open {order.durationLabel}</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <span className="text-slate-200">{startIst}</span>
+                                    <span className="text-slate-600"> → </span>
+                                    <span className="text-slate-200">{endIst ?? '—'}</span> IST
+                                    {order.durationLabel && (
+                                      <span className="text-slate-500"> · {order.durationLabel}</span>
+                                    )}
+                                  </>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -751,17 +791,37 @@ export const OrchestratorCanvas: React.FC<OrchestratorCanvasProps> = ({
 
                         <td className="py-3.5 px-3 align-middle text-right font-mono-num whitespace-nowrap">
                           <div className="text-slate-200">
-                            ₹{order.entryPrice.toFixed(1)}{' '}
-                            <span className="text-slate-600">→</span> ₹
-                            {currentOrExit.toFixed(1)}
+                            {hasEntryFill ? (
+                              <>
+                                <span className="text-[10px] text-slate-500 mr-1">Entry</span>
+                                ₹{order.entryPrice.toFixed(2)}{' '}
+                                <span className="text-slate-600">→</span>{' '}
+                                <span className="text-[10px] text-slate-500 mr-0.5">
+                                  {order.isOpen ? 'LTP' : 'Exit'}
+                                </span>
+                                ₹{currentOrExit.toFixed(2)}
+                              </>
+                            ) : (
+                              <>
+                                <span className="text-[10px] text-slate-500 mr-1">Signal</span>
+                                ₹{(order.signalPrice || 0).toFixed(2)}
+                              </>
+                            )}
                           </div>
-                          <div className="text-[11px] text-slate-500 mt-0.5">
-                            {order.stopLossPrice !== null
-                              ? `SL ₹${order.stopLossPrice.toFixed(1)}`
-                              : 'No SL'}
-                            {order.targetPrice !== null
-                              ? ` · T ₹${order.targetPrice.toFixed(1)}`
-                              : ''}
+                          <div className="text-[11px] text-slate-400 mt-0.5">
+                            <span className="text-rose-300/90">
+                              SL{' '}
+                              {order.stopLossPrice !== null
+                                ? `₹${order.stopLossPrice.toFixed(2)}`
+                                : '—'}
+                            </span>
+                            <span className="text-slate-600"> · </span>
+                            <span className="text-emerald-300/90">
+                              Target{' '}
+                              {order.targetPrice !== null
+                                ? `₹${order.targetPrice.toFixed(2)}`
+                                : '—'}
+                            </span>
                           </div>
                         </td>
 
@@ -785,7 +845,60 @@ export const OrchestratorCanvas: React.FC<OrchestratorCanvasProps> = ({
 
                       {isExpanded && (
                         <tr className="bg-[#0B0F17]">
-                          <td colSpan={5} className="px-6 py-3 text-[11px] text-slate-400">
+                          <td colSpan={5} className="px-6 py-3.5 text-[11px] text-slate-400 space-y-2.5">
+                            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 font-mono-num">
+                              <div className="bg-[#090B10] border border-slate-800/80 rounded-lg px-2.5 py-1.5">
+                                <div className="text-[10px] text-slate-500">Start (IST)</div>
+                                <div className="text-slate-100 font-medium">{startIst} IST</div>
+                              </div>
+                              <div className="bg-[#090B10] border border-slate-800/80 rounded-lg px-2.5 py-1.5">
+                                <div className="text-[10px] text-slate-500">End (IST)</div>
+                                <div className="text-slate-100 font-medium">
+                                  {endIst ? `${endIst} IST` : 'Active (Open)'}
+                                </div>
+                              </div>
+                              <div className="bg-[#090B10] border border-slate-800/80 rounded-lg px-2.5 py-1.5">
+                                <div className="text-[10px] text-slate-500">Entry Price</div>
+                                <div className="text-white font-medium">
+                                  {hasEntryFill ? `₹${order.entryPrice.toFixed(2)}` : 'Not Filled'}
+                                </div>
+                              </div>
+                              <div className="bg-[#090B10] border border-slate-800/80 rounded-lg px-2.5 py-1.5">
+                                <div className="text-[10px] text-slate-500">
+                                  {order.isOpen ? 'Live LTP' : 'Exit Price'}
+                                </div>
+                                <div className="text-white font-medium">
+                                  ₹{currentOrExit.toFixed(2)}
+                                </div>
+                              </div>
+                              <div className="bg-[#090B10] border border-slate-800/80 rounded-lg px-2.5 py-1.5">
+                                <div className="text-[10px] text-slate-500">Initial SL</div>
+                                <div className="text-rose-300 font-medium">
+                                  {order.initialStopLoss !== null
+                                    ? `₹${order.initialStopLoss.toFixed(2)}`
+                                    : '—'}
+                                </div>
+                              </div>
+                              <div className="bg-[#090B10] border border-slate-800/80 rounded-lg px-2.5 py-1.5">
+                                <div className="text-[10px] text-slate-500">
+                                  {slTrailed ? 'Trailed SL' : 'Final / Active SL'}
+                                </div>
+                                <div className={slTrailed ? 'text-emerald-300 font-medium' : 'text-rose-300 font-medium'}>
+                                  {order.stopLossPrice !== null
+                                    ? `₹${order.stopLossPrice.toFixed(2)}`
+                                    : '—'}
+                                </div>
+                              </div>
+                              <div className="bg-[#090B10] border border-slate-800/80 rounded-lg px-2.5 py-1.5">
+                                <div className="text-[10px] text-slate-500">Target Price</div>
+                                <div className="text-emerald-300 font-medium">
+                                  {order.targetPrice !== null
+                                    ? `₹${order.targetPrice.toFixed(2)}`
+                                    : '—'}
+                                </div>
+                              </div>
+                            </div>
+
                             <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-1.5">
                               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono-num">
                                 <span>
@@ -793,7 +906,7 @@ export const OrchestratorCanvas: React.FC<OrchestratorCanvasProps> = ({
                                 </span>
                                 <span className="text-slate-700">·</span>
                                 <span>
-                                  SL{' '}
+                                  SL ID{' '}
                                   <strong className="text-slate-200">
                                     {order.slOrderId ?? 'None'}
                                   </strong>

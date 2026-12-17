@@ -223,10 +223,15 @@ export class ReadinessTrackerManager {
   private state: PersistedTrackerState;
   private timer: NodeJS.Timeout | null = null;
   private eodEvaluationInFlight = false;
+  private onStateChanged?: (state: PersistedTrackerState) => void;
 
   constructor(deps: ReadinessTrackerDeps) {
     this.deps = deps;
     this.state = this.loadStateFromDisk();
+  }
+
+  setStateChangeListener(listener: (state: PersistedTrackerState) => void): void {
+    this.onStateChanged = listener;
   }
 
   start(): void {
@@ -283,6 +288,65 @@ export class ReadinessTrackerManager {
       latestGeminiBriefing: this.state.latestGeminiBriefing,
       dailyLogs: this.state.dailyLogs.slice(0, 30),
     };
+  }
+
+  exportPersistedState(): PersistedTrackerState {
+    return {
+      ...this.state,
+      overrides: { ...this.state.overrides },
+      dailyLogs: this.state.dailyLogs.slice(0, 30),
+    };
+  }
+
+  mergeCloudState(cloud: Partial<PersistedTrackerState> | null | undefined): boolean {
+    if (!cloud || typeof cloud !== 'object') return false;
+    let changed = false;
+
+    if (cloud.overrides && typeof cloud.overrides === 'object') {
+      for (const [id, ov] of Object.entries(cloud.overrides)) {
+        const key = id as ReadinessMilestoneId;
+        if (!ov || typeof ov !== 'object') continue;
+        const local = this.state.overrides[key];
+        if (!local || (!local.manualVerified && ov.manualVerified) || (!local.operatorNote && ov.operatorNote)) {
+          this.state.overrides[key] = {
+            manualVerified: Boolean(ov.manualVerified || local?.manualVerified),
+            completedAtIso: ov.completedAtIso ?? local?.completedAtIso ?? null,
+            operatorNote: (local?.operatorNote || ov.operatorNote || '').slice(0, 280),
+            googleTaskId: local?.googleTaskId ?? ov.googleTaskId ?? null,
+            googleTaskStatus: local?.googleTaskStatus && local.googleTaskStatus !== 'NOT_SYNCED'
+              ? local.googleTaskStatus
+              : (ov.googleTaskStatus ?? 'NOT_SYNCED'),
+            lastTaskSyncedAtIso: local?.lastTaskSyncedAtIso ?? ov.lastTaskSyncedAtIso ?? null,
+          };
+          changed = true;
+        }
+      }
+    }
+
+    if (Array.isArray(cloud.dailyLogs) && cloud.dailyLogs.length > 0) {
+      const existingDates = new Set(this.state.dailyLogs.map((d) => d.istDate));
+      for (const log of cloud.dailyLogs.slice(0, 30)) {
+        if (log && typeof log.istDate === 'string' && !existingDates.has(log.istDate)) {
+          this.state.dailyLogs.push(log);
+          existingDates.add(log.istDate);
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.state.dailyLogs.sort((a, b) => b.istDate.localeCompare(a.istDate));
+        this.state.dailyLogs = this.state.dailyLogs.slice(0, 60);
+      }
+    }
+
+    if (!this.state.latestGeminiBriefing && cloud.latestGeminiBriefing) {
+      this.state.latestGeminiBriefing = cloud.latestGeminiBriefing;
+      changed = true;
+    }
+
+    if (changed) {
+      this.saveStateToDisk();
+    }
+    return changed;
   }
 
   updateConfig(input: {
@@ -839,5 +903,6 @@ export class ReadinessTrackerManager {
     } catch {
       // Non-fatal on read-only filesystems
     }
+    this.onStateChanged?.(this.exportPersistedState());
   }
 }
