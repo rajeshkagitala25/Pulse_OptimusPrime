@@ -82,7 +82,7 @@ export const SimpleMarketsView: React.FC<SimpleMarketsViewProps> = ({
     void loadChain();
     const timer = setInterval(() => {
       void loadChain();
-    }, 10_000);
+    }, 2_500);
     return () => {
       active = false;
       clearInterval(timer);

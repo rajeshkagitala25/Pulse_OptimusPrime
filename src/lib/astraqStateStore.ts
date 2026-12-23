@@ -213,7 +213,7 @@ export function validateBrainModelStructure(model: unknown): {
   if (!m.specialistA || typeof m.specialistA !== 'object') {
     issues.push('Missing specialistA GBDT snapshot');
   } else {
-    if (!Array.isArray(m.specialistA.trees) || m.specialistA.trees.length === 0) {
+    if (!Array.isArray(m.specialistA.trees) || (m.specialistA.trees.length === 0 && m.specialistA.trainedSamples > 0)) {
       issues.push('specialistA.trees is empty');
     } else if (!Number.isFinite(m.specialistA.baseLogOdds)) {
       issues.push('specialistA.baseLogOdds is non-finite');
@@ -293,19 +293,21 @@ export function verifyRetainedBrainModel(args: {
   const sampleProbsPct: number[] = [];
   let inferenceValid = false;
 
-  if (structural.valid && args.corpus.length >= 5) {
-    const indices = [
-      0,
-      Math.floor(args.corpus.length * 0.25),
-      Math.floor(args.corpus.length * 0.5),
-      Math.floor(args.corpus.length * 0.75),
-      args.corpus.length - 1,
+  if (structural.valid) {
+    // Fixed canonical 35-dim probe vectors (invariant to growing PostgreSQL corpus size)
+    // so identical trained weights always produce the exact same predictionFingerprint.
+    const probes: Array<readonly number[]> = [
+      new Array<number>(35).fill(0),
+      new Array<number>(35).fill(0.25),
+      new Array<number>(35).fill(-0.25),
+      Array.from({ length: 35 }, (_, idx) => (idx % 2 === 0 ? 0.5 : -0.35)),
+      Array.from({ length: 35 }, (_, idx) => (idx % 3 === 0 ? -0.6 : 0.4)),
     ];
+
     let allFinite = true;
-    for (const idx of indices) {
+    for (let i = 0; i < probes.length; i += 1) {
       try {
-        const sample = args.corpus[idx];
-        const pred = predictTwoSpecialistBrainV2(args.model, sample.featureVector35, true);
+        const pred = predictTwoSpecialistBrainV2(args.model, probes[i], true);
         const specBValid = pred.specialistBProb === null || Number.isFinite(pred.specialistBProb);
         if (
           !Number.isFinite(pred.calibratedProbPct) ||
@@ -315,20 +317,18 @@ export function verifyRetainedBrainModel(args: {
           !specBValid
         ) {
           allFinite = false;
-          issues.push(`Non-finite prediction at corpus index ${idx}`);
+          issues.push(`Non-finite prediction at probe index ${i}`);
         } else {
           sampleProbsPct.push(Number(pred.calibratedProbPct.toFixed(4)));
         }
       } catch (err) {
         allFinite = false;
         issues.push(
-          `Inference threw at corpus index ${idx}: ${err instanceof Error ? err.message : String(err)}`
+          `Inference threw at probe index ${i}: ${err instanceof Error ? err.message : String(err)}`
         );
       }
     }
     inferenceValid = allFinite && sampleProbsPct.length === 5;
-  } else if (args.corpus.length < 5) {
-    issues.push('Corpus too small for 5-sample inference verification');
   }
 
   const fingerprintInput = JSON.stringify({
@@ -594,6 +594,8 @@ export class AstraqStateStore {
     lastMlTrainOutcome?: string | null;
     latestGeminiReflection?: string | null;
     predictionFingerprint?: string | null;
+    trainingDataSource?: 'FROZEN_BASE_UNTIL_REAL_DATA' | 'REAL_STREAM_TRAINED';
+    realSampleCount?: number;
   }): boolean {
     const check = validateBrainModelStructure(args.champion);
     if (!check.valid) return false;
@@ -647,7 +649,12 @@ export class AstraqStateStore {
       updatedAtIso: nowIso,
     });
     if (this.postgresWriteEnabled && isSqlConfigured()) {
-      void saveModelSnapshotPg(payload).catch((err) => {
+      const source =
+        args.trainingDataSource ??
+        (args.champion.specialistA.trainedSamples >= 30 && (args.realSampleCount ?? 0) >= 30
+          ? 'REAL_STREAM_TRAINED'
+          : 'FROZEN_BASE_UNTIL_REAL_DATA');
+      void saveModelSnapshotPg(payload, source, args.realSampleCount ?? 0).catch((err) => {
         console.error('[AstraqStateStore] PostgreSQL model snapshot write skipped:', err);
       });
     }

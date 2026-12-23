@@ -53,130 +53,6 @@ function toCompactToken(iso: string): string {
   return `${String(d).padStart(2, '0')}${months[(m - 1) % 12]}${String(y).slice(-2)}`;
 }
 
-function buildSyntheticContracts(
-  specs: readonly MultiAssetSpec[],
-  segment: 'NSE' | 'BSE' | 'MCX',
-  refDate: Date
-): InstrumentContract[] {
-  const istDate = getIstDateString(refDate);
-  const out: InstrumentContract[] = [];
-
-  for (const spec of specs) {
-    if (!spec.optionSegment.startsWith(segment)) continue;
-
-    // Underlying spot/index contract
-    out.push({
-      instrumentKey: spec.underlyingInstrumentKey ?? `${spec.underlyingSegment}|${spec.symbol}`,
-      underlyingId: spec.id,
-      symbol: spec.symbol,
-      exchangeSegment: spec.underlyingSegment,
-      optionType: 'SPOT',
-      strike: null,
-      expiryIso: null,
-      lotSize: spec.defaultLotSize,
-      tickSize: 0.05,
-    });
-
-    const weekday = spec.expiryWeekday ?? 4;
-    const expiries: string[] =
-      spec.expiryCycle === 'WEEKLY'
-        ? [
-            nextWeekdayIso(istDate, weekday, 0),
-            nextWeekdayIso(istDate, weekday, 1),
-            lastWeekdayOfMonthIso(istDate, weekday, 0),
-          ]
-        : [
-            lastWeekdayOfMonthIso(istDate, weekday, 0),
-            lastWeekdayOfMonthIso(istDate, weekday, 1),
-          ];
-
-    const uniqueExpiries = Array.from(new Set(expiries)).sort();
-
-    if (spec.isFuturesUnderlying) {
-      for (const exp of uniqueExpiries) {
-        out.push({
-          instrumentKey: `${spec.optionSegment}|${spec.symbol}${toCompactToken(exp)}FUT`,
-          underlyingId: spec.id,
-          symbol: `${spec.symbol}FUT`,
-          exchangeSegment: spec.optionSegment,
-          optionType: 'FUT',
-          strike: null,
-          expiryIso: exp,
-          lotSize: spec.defaultLotSize,
-          tickSize: 0.05,
-        });
-      }
-    }
-
-    const atm = Math.round(spec.fallbackSpot / spec.strikeStep) * spec.strikeStep;
-    const radius = spec.atmSubscriptionRadiusSteps ?? 5;
-    for (const exp of uniqueExpiries) {
-      for (let i = -radius; i <= radius; i++) {
-        const strike = atm + i * spec.strikeStep;
-        if (strike <= 0) continue;
-        for (const opt of ['CE', 'PE'] as const) {
-          out.push({
-            instrumentKey: `${spec.optionSegment}|${spec.symbol}${toCompactToken(exp)}${strike}${opt}`,
-            underlyingId: spec.id,
-            symbol: `${spec.symbol}${strike}${opt}`,
-            exchangeSegment: spec.optionSegment,
-            optionType: opt,
-            strike,
-            expiryIso: exp,
-            lotSize: spec.defaultLotSize,
-            tickSize: 0.05,
-          });
-        }
-      }
-    }
-  }
-
-  return out;
-}
-
-function buildSyntheticBars(
-  baseSpot: number,
-  interval: '1m' | '5m',
-  tradingDays: number,
-  seed = 42
-): OHLCBar[] {
-  const barsPerDay = interval === '1m' ? 375 : 75;
-  const totalBars = Math.max(30, tradingDays * barsPerDay);
-  const stepMs = interval === '1m' ? 60_000 : 300_000;
-  const now = Date.now();
-  const bars: OHLCBar[] = [];
-  let s = seed >>> 0;
-  const rand = () => {
-    s = (s + 0x6d2b79f5) | 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-
-  let price = baseSpot;
-  for (let i = 0; i < totalBars; i++) {
-    const ts = now - (totalBars - i) * stepMs;
-    const open = price;
-    const pctMove = (rand() - 0.495) * 0.0028;
-    const close = round2(Math.max(10, open * (1 + pctMove)));
-    const wick = Math.max(0.5, open * 0.0009 * (0.4 + rand()));
-    const high = round2(Math.max(open, close) + wick);
-    const low = round2(Math.max(1, Math.min(open, close) - wick));
-    const volume = Math.round(80_000 + rand() * 140_000);
-    bars.push({
-      timestamp: ts,
-      timeLabel: new Date(ts).toISOString().slice(11, 16),
-      open,
-      high,
-      low,
-      close,
-      volume,
-    });
-    price = close;
-  }
-  return bars;
-}
-
 abstract class BaseFeedAdapter implements IMarketFeedAdapter {
   abstract readonly id: string;
   abstract readonly name: string;
@@ -200,7 +76,7 @@ abstract class BaseFeedAdapter implements IMarketFeedAdapter {
   }
 
   async connect(): Promise<void> {
-    this.health = this.id === 'simulated' ? 'SIMULATED' : 'CONNECTED';
+    this.health = 'CONNECTED';
   }
 
   async disconnect(): Promise<void> {
@@ -244,67 +120,29 @@ abstract class BaseFeedAdapter implements IMarketFeedAdapter {
   getHealth(): FeedHealthReport {
     return {
       status: this.health,
-      connected: this.health === 'CONNECTED' || this.health === 'SIMULATED',
+      connected: this.health === 'CONNECTED',
       subscribedKeys: this.subscribed.size,
       lastTickAtMs: this.lastTickAtMs,
     };
   }
 
   async fetchInstrumentMaster(
-    segment: 'NSE' | 'BSE' | 'MCX',
-    refDate: Date = new Date()
+    _segment: 'NSE' | 'BSE' | 'MCX',
+    _refDate: Date = new Date()
   ): Promise<InstrumentContract[]> {
-    return buildSyntheticContracts(this.assetSpecs, segment, refDate);
+    return [];
   }
 
   async fetchHistoricalBars(
-    instrumentKey: string,
-    interval: '1m' | '5m',
-    tradingDays: number
+    _instrumentKey: string,
+    _interval: '1m' | '5m',
+    _tradingDays: number
   ): Promise<OHLCBar[]> {
-    const matched = this.assetSpecs.find(
-      (s) => s.underlyingInstrumentKey === instrumentKey || instrumentKey.includes(s.symbol)
-    );
-    const base = matched?.fallbackSpot ?? 24800;
-    return buildSyntheticBars(base, interval, tradingDays);
+    return [];
   }
 
-  async fetchOptionChain(underlyingId: string, expiryIso: string): Promise<OptionQuoteLive[]> {
-    const spec = this.assetSpecs.find((s) => s.id === underlyingId);
-    if (!spec) return [];
-    const spot = spec.fallbackSpot;
-    const atm = Math.round(spot / spec.strikeStep) * spec.strikeStep;
-    const radius = spec.atmSubscriptionRadiusSteps ?? 5;
-    const quotes: OptionQuoteLive[] = [];
-
-    for (let i = -radius; i <= radius; i++) {
-      const strike = atm + i * spec.strikeStep;
-      if (strike <= 0) continue;
-      for (const opt of ['CE', 'PE'] as const) {
-        const bs = calculateBlackScholes(spot, strike, 4, 14.2, opt);
-        const halfSpread = round2(bs.premium * 0.002);
-        quotes.push({
-          instrumentKey: `${spec.optionSegment}|${spec.symbol}${toCompactToken(expiryIso)}${strike}${opt}`,
-          strike,
-          optionType: opt as OptionSide,
-          expiryIso,
-          lotSize: spec.defaultLotSize,
-          exchangeSegment: spec.optionSegment,
-          ltp: bs.premium,
-          bid: round2(Math.max(0.05, bs.premium - halfSpread)),
-          ask: round2(bs.premium + halfSpread),
-          oi: Math.round(spec.defaultLotSize * 50_000 * Math.exp(-Math.pow(i / 3.5, 2))),
-          changeOi: opt === 'PE' ? 120_000 : -65_000,
-          iv: bs.iv,
-          delta: bs.delta,
-          gamma: bs.gamma,
-          theta: bs.theta,
-          vega: bs.vega,
-          volume: 250_000,
-        });
-      }
-    }
-    return quotes;
+  async fetchOptionChain(_underlyingId: string, _expiryIso: string): Promise<OptionQuoteLive[]> {
+    return [];
   }
 }
 
@@ -731,12 +569,12 @@ export class UpstoxV3FeedAdapter extends BaseFeedAdapter implements ILiveTokenFe
   }
 
   getBrokerStatus(): BrokerConnectionStatus {
-    const feedMode: FeedMode = this.accessToken ? 'LIVE_UPSTOX_V3' : 'SIMULATED';
+    const feedMode: FeedMode = 'LIVE_UPSTOX_V3';
     return {
       provider: this.id,
       feedMode,
       feedHealth: this.health,
-      connected: this.health === 'CONNECTED' || this.health === 'SIMULATED',
+      connected: this.health === 'CONNECTED',
       tokenConfigured: this.accessToken !== null,
       maskedToken: maskToken(this.accessToken),
       tokenSource: this.tokenSource,
@@ -1146,8 +984,8 @@ export class UpstoxV3FeedAdapter extends BaseFeedAdapter implements ILiveTokenFe
     this.teardownCurrentSocket(1000, 'reconnect');
 
     if (!this.accessToken) {
-      this.health = 'SIMULATED';
-      this.lastError = null;
+      this.health = 'DISCONNECTED';
+      this.lastError = 'Upstox access token not configured';
       this.emitStatusChange();
       return;
     }
@@ -1564,7 +1402,7 @@ export class UpstoxV3FeedAdapter extends BaseFeedAdapter implements ILiveTokenFe
     this.wsReconnectCount = 0;
     this.consecutiveReconnectAttempts = 0;
     this.lastError = null;
-    this.health = 'SIMULATED';
+    this.health = 'DISCONNECTED';
 
     this.emitStatusChange();
     return this.getBrokerStatus();
@@ -1690,7 +1528,7 @@ export class DhanHQv2FeedAdapter extends BaseFeedAdapter {
   }
 
   override async connect(): Promise<void> {
-    this.health = this.clientId && this.accessToken ? 'CONNECTED' : 'SIMULATED';
+    this.health = this.clientId && this.accessToken ? 'CONNECTED' : 'DISCONNECTED';
   }
 }
 
@@ -1711,20 +1549,6 @@ export class TrueDataFeedAdapter extends BaseFeedAdapter {
   }
 
   override async connect(): Promise<void> {
-    this.health = this.apiKey ? 'CONNECTED' : 'SIMULATED';
-  }
-}
-
-/**
- * Deterministic zero-dependency simulated feed adapter for offline dev, testing, and stress benchmarks.
- */
-export class SimulatedFeedAdapter extends BaseFeedAdapter {
-  readonly id = 'simulated';
-  readonly name = 'Deterministic Simulated Binary Tick Feed';
-  readonly supportsMcxOptionChain = true;
-  readonly maxKeysPerSocket = 5_000;
-
-  constructor(specs: readonly MultiAssetSpec[] = CORE_INDEX_SPECS) {
-    super(specs);
+    this.health = this.apiKey ? 'CONNECTED' : 'DISCONNECTED';
   }
 }

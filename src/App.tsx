@@ -76,6 +76,7 @@ export default function App() {
   const [loading, setLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [wsLiveConnected, setWsLiveConnected] = useState<boolean>(false);
+  const [pushTransport, setPushTransport] = useState<'WS' | 'SSE' | 'POLL'>('POLL');
 
   const [bannerNotice, setBannerNotice] = useState<{ tone: 'info' | 'warn'; text: string } | null>(
     null
@@ -95,6 +96,7 @@ export default function App() {
   const lastFailoverMirrorMsRef = useRef<number>(0);
   const pulseInFlightRef = useRef<boolean>(false);
   const loadedModelVersionRef = useRef<number | null>(null);
+  const loadedWfRunIdRef = useRef<string | null>(null);
 
   const handleTabSelect = useCallback((tab: WorkspaceTab) => {
     setActiveTab(tab);
@@ -125,6 +127,7 @@ export default function App() {
       }
       const data = await res.json();
       loadedModelVersionRef.current = data?.mlSummary?.version ?? null;
+      loadedWfRunIdRef.current = data?.mlSummary?.walkForward?.runId ?? null;
       setOverview(data);
       setLoadError(null);
     } catch (err) {
@@ -140,11 +143,15 @@ export default function App() {
     (pulse: any) => {
       if (!pulse || typeof pulse !== 'object') return;
       const nextModelVersion: number | null = pulse?.mlLive?.version ?? null;
+      const nextWfRunId: string | null = pulse?.mlLive?.walkForwardRunId ?? null;
 
       if (
-        loadedModelVersionRef.current !== null &&
-        nextModelVersion !== null &&
-        nextModelVersion !== loadedModelVersionRef.current
+        (loadedModelVersionRef.current !== null &&
+          nextModelVersion !== null &&
+          nextModelVersion !== loadedModelVersionRef.current) ||
+        (loadedWfRunIdRef.current !== null &&
+          nextWfRunId !== null &&
+          nextWfRunId !== loadedWfRunIdRef.current)
       ) {
         void loadOverview(true);
         return;
@@ -179,6 +186,122 @@ export default function App() {
     [loadOverview]
   );
 
+  const applyTickBatch = useCallback(
+    (
+      ticks: Array<{
+        instrumentKey: string;
+        symbol?: string;
+        ltp: number;
+        prevClose?: number;
+        changePct?: number;
+        bid?: number;
+        ask?: number;
+        spreadPct?: number;
+        volume?: number;
+        oi?: number;
+        updatedAtMs?: number;
+        liveSource?: string;
+      }>,
+      liveTickCount?: number
+    ) => {
+      if (!Array.isArray(ticks) || ticks.length === 0) return;
+      setOverview((prev: any) => {
+        if (!prev) return prev;
+        const byKey = new Map<string, any>();
+        const bySym = new Map<string, any>();
+        for (const t of ticks) {
+          if (t?.instrumentKey) byKey.set(t.instrumentKey, t);
+          if (t?.symbol) bySym.set(String(t.symbol).toUpperCase(), t);
+        }
+
+        const prevBook: any[] = Array.isArray(prev.tickBook) ? prev.tickBook : [];
+        const seenKeys = new Set<string>();
+        const nextBook = prevBook.map((entry) => {
+          const delta = byKey.get(entry.instrumentKey);
+          if (!delta) return entry;
+          seenKeys.add(entry.instrumentKey);
+          return { ...entry, ...delta };
+        });
+        for (const [k, delta] of byKey.entries()) {
+          if (!seenKeys.has(k)) nextBook.push(delta);
+        }
+
+        let nextAutonomous = prev.autonomous;
+        if (prev.autonomous && Array.isArray(prev.autonomous.universe)) {
+          let universeChanged = false;
+          const nextUniverse = prev.autonomous.universe.map((asset: any) => {
+            const symKey = String(asset.symbol || '').toUpperCase();
+            const delta =
+              bySym.get(symKey) ??
+              (symKey === 'NIFTY' ? byKey.get('NSE_INDEX|Nifty 50') : undefined) ??
+              (symKey === 'BANKNIFTY' ? byKey.get('NSE_INDEX|Nifty Bank') : undefined) ??
+              (symKey === 'SENSEX' ? byKey.get('BSE_INDEX|SENSEX') : undefined);
+            if (!delta || !(delta.ltp > 0)) return asset;
+            universeChanged = true;
+            const ltp = Number(delta.ltp.toFixed(2));
+            const step = Number(asset.strikeStep) || 50;
+            return {
+              ...asset,
+              spotPrice: ltp,
+              dayChangePct: typeof delta.changePct === 'number' ? delta.changePct : asset.dayChangePct,
+              isLiveQuote:
+                delta.liveSource === 'LIVE_WS' || delta.liveSource === 'LIVE_REST'
+                  ? true
+                  : asset.isLiveQuote,
+              atmStrike: Math.round(ltp / step) * step,
+            };
+          });
+
+          const nextChannels = Array.isArray(prev.autonomous.channels)
+            ? prev.autonomous.channels.map((ch: any) => {
+                const delta =
+                  ch.group === 'NIFTY'
+                    ? byKey.get('NSE_INDEX|Nifty 50')
+                    : ch.group === 'BANKNIFTY'
+                    ? byKey.get('NSE_INDEX|Nifty Bank')
+                    : ch.group === 'SENSEX'
+                    ? byKey.get('BSE_INDEX|SENSEX')
+                    : undefined;
+                if (!delta || !(delta.ltp > 0)) return ch;
+                return { ...ch, spotPrice: Number(delta.ltp.toFixed(2)) };
+              })
+            : prev.autonomous.channels;
+
+          if (universeChanged) {
+            nextAutonomous = {
+              ...prev.autonomous,
+              universe: nextUniverse,
+              channels: nextChannels,
+            };
+          }
+        }
+
+        const nextWsFeed = prev.wsFeed
+          ? {
+              ...prev.wsFeed,
+              lastTickAgeMs: 0,
+              liveTickCount:
+                typeof liveTickCount === 'number' && liveTickCount > (prev.wsFeed.liveTickCount ?? 0)
+                  ? liveTickCount
+                  : (prev.wsFeed.liveTickCount ?? 0) + ticks.length,
+              tickCount:
+                typeof liveTickCount === 'number' && liveTickCount > (prev.wsFeed.tickCount ?? 0)
+                  ? liveTickCount
+                  : (prev.wsFeed.tickCount ?? 0) + ticks.length,
+            }
+          : prev.wsFeed;
+
+        return {
+          ...prev,
+          tickBook: nextBook,
+          wsFeed: nextWsFeed,
+          autonomous: nextAutonomous,
+        };
+      });
+    },
+    []
+  );
+
   const loadLivePulseFallback = useCallback(async () => {
     if (pulseInFlightRef.current) return;
     if (typeof document !== 'undefined' && document.hidden) return;
@@ -195,14 +318,71 @@ export default function App() {
     }
   }, [applyLivePulse]);
 
-  // 1. Initial full overview load + Real-Time Browser WebSocket (`/ws/v3`) for sub-second updates
+  // 1. Initial full overview load + Zero-Lag Dual Push (`/ws/v3` WebSocket + automatic `/api/v3/stream` SSE failover)
   useEffect(() => {
     void loadOverview(false);
 
     let disposed = false;
     let socket: WebSocket | null = null;
+    let eventSource: EventSource | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectAttempt = 0;
+
+    const handleFrame = (raw: string) => {
+      try {
+        const msg = JSON.parse(raw) as {
+          type?: string;
+          data?: unknown;
+          ticks?: any[];
+          liveTickCount?: number;
+        };
+        if (msg.type === 'TICK_BATCH' && Array.isArray(msg.ticks)) {
+          applyTickBatch(msg.ticks, msg.liveTickCount);
+        } else if ((msg.type === 'PULSE_SNAPSHOT' || msg.type === 'PULSE_UPDATE') && msg.data) {
+          applyLivePulse(msg.data);
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+
+    const closeSse = () => {
+      if (eventSource) {
+        try {
+          eventSource.close();
+        } catch {
+          // Ignore close error
+        }
+        eventSource = null;
+      }
+    };
+
+    const connectSse = () => {
+      if (disposed || typeof window === 'undefined' || typeof EventSource === 'undefined') return;
+      if (eventSource && eventSource.readyState !== EventSource.CLOSED) return;
+      try {
+        const es = new EventSource('/api/v3/stream');
+        eventSource = es;
+        es.onopen = () => {
+          if (disposed) return;
+          setWsLiveConnected(true);
+          setPushTransport('SSE');
+        };
+        es.onmessage = (ev) => {
+          handleFrame(String(ev.data));
+        };
+        es.onerror = () => {
+          if (disposed) return;
+          if (!socket || socket.readyState !== WebSocket.OPEN) {
+            setWsLiveConnected(false);
+            setPushTransport('POLL');
+          }
+        };
+      } catch {
+        setWsLiveConnected(false);
+        setPushTransport('POLL');
+      }
+    };
 
     const connectWs = () => {
       if (disposed || typeof window === 'undefined') return;
@@ -211,34 +391,29 @@ export default function App() {
       try {
         socket = new WebSocket(wsUrl);
       } catch {
-        setWsLiveConnected(false);
+        connectSse();
         return;
       }
 
       socket.onopen = () => {
         reconnectAttempt = 0;
+        closeSse();
         setWsLiveConnected(true);
+        setPushTransport('WS');
       };
 
       socket.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(String(ev.data)) as { type?: string; data?: unknown };
-          if ((msg.type === 'PULSE_SNAPSHOT' || msg.type === 'PULSE_UPDATE') && msg.data) {
-            applyLivePulse(msg.data);
-          }
-        } catch {
-          // Ignore malformed frame
-        }
+        handleFrame(String(ev.data));
       };
 
       socket.onerror = () => {
-        setWsLiveConnected(false);
+        connectSse();
       };
 
       socket.onclose = () => {
-        setWsLiveConnected(false);
         if (disposed) return;
-        const delayMs = Math.min(10_000, 1_000 * Math.pow(1.6, reconnectAttempt));
+        connectSse();
+        const delayMs = Math.min(10_000, 1_500 * Math.pow(1.6, reconnectAttempt));
         reconnectAttempt += 1;
         reconnectTimer = setTimeout(connectWs, delayMs);
       };
@@ -246,12 +421,14 @@ export default function App() {
 
     connectWs();
 
-    // Quiet 5s HTTP fallback ONLY if WebSocket is currently disconnected
+    // Fast 1s HTTP fallback ONLY if BOTH WebSocket and SSE are currently disconnected
     const fallbackTimer = setInterval(() => {
-      if (!socket || socket.readyState !== WebSocket.OPEN) {
+      const wsOpen = Boolean(socket && socket.readyState === WebSocket.OPEN);
+      const sseOpen = Boolean(eventSource && eventSource.readyState === EventSource.OPEN);
+      if (!wsOpen && !sseOpen) {
         void loadLivePulseFallback();
       }
-    }, 5_000);
+    }, 1_000);
 
     const handleVisibility = () => {
       if (typeof document !== 'undefined' && !document.hidden) {
@@ -269,6 +446,7 @@ export default function App() {
       clearInterval(fallbackTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       document.removeEventListener('visibilitychange', handleVisibility);
+      closeSse();
       if (socket) {
         try {
           socket.close();
@@ -277,7 +455,7 @@ export default function App() {
         }
       }
     };
-  }, [loadOverview, applyLivePulse, loadLivePulseFallback]);
+  }, [loadOverview, applyLivePulse, applyTickBatch, loadLivePulseFallback]);
 
   // 2. Persistent Google Single Sign-On (SSO) Listener + Profile Persistence + Automatic Failover Check
   useEffect(() => {
@@ -683,7 +861,11 @@ export default function App() {
                   }`}
                 >
                   <Wifi className="w-3 h-3" />
-                  {wsLiveConnected ? 'WS Push Live' : 'HTTP Fallback'}
+                  {pushTransport === 'WS'
+                    ? 'WS Push Live'
+                    : pushTransport === 'SSE'
+                    ? 'SSE Push Live'
+                    : 'HTTP Fallback'}
                 </span>
                 <span className="text-slate-700">·</span>
                 <span

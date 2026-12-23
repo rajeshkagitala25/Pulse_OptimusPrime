@@ -231,7 +231,12 @@ export interface TwoSpecialistPrediction {
   topContributors: Array<{ feature: string; value: number; importancePct: number }>;
   decisionMode: BrainDecisionMode;
   geminiDecisionProbPct?: number | null;
+  geminiApproveConfidence?: number | null;
   geminiRiskTag?: string | null;
+  geminiQualityScore?: number | null;
+  geminiQualityLabel?: string | null;
+  geminiQualityConfidence?: number | null;
+  geminiShadowStatus?: string | null;
 }
 
 export interface HistoricalLabeledSetupV2 {

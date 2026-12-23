@@ -242,234 +242,68 @@ export function extractFeatureVector35(input: Feature35ExtractionInput): number[
 }
 
 /**
- * Deterministic PRNG (Mulberry32) so 5-year walk-forward benchmarks are 100% reproducible.
+ * Builds an ML training/validation corpus strictly from REAL recorded PostgreSQL live samples.
+ * Zero synthetic bars, zero PRNG random walks, zero fabricated option premiums or labels.
  */
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+export function buildRealCorpusFromLiveSamples(
+  samples: ReadonlyArray<{
+    x35: readonly number[];
+    y: 0 | 1;
+    weight?: number;
+    kind: 'LIVE_TRADE' | 'SHADOW_VETO';
+    dateIst?: string;
+    timestampMs?: number;
+    netPnlInr?: number;
+    chargesInr?: number;
+    spotPrice?: number;
+    indiaVix?: number;
+  }>,
+  referenceDateIst?: string
+): HistoricalLabeledSetupV2[] {
+  const refDate =
+    referenceDateIst ?? new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
 
-let cachedCorpusV2: HistoricalLabeledSetupV2[] | null = null;
+  return samples
+    .filter((s) => Array.isArray(s.x35) && s.x35.length === 35 && (s.y === 0 || s.y === 1))
+    .map((s, idx) => {
+      const dateIst = s.dateIst ?? refDate;
+      const timestampMs = s.timestampMs ?? Date.now() - (samples.length - idx) * 60_000;
+      const netPnlInr = Number.isFinite(s.netPnlInr) ? Number(s.netPnlInr) : 0;
+      const chargesInr = Number.isFinite(s.chargesInr) ? Number(s.chargesInr) : 0;
+      return {
+        id: `REAL-${dateIst}-${idx + 1}`,
+        dateIst,
+        year: dateIst.slice(0, 4),
+        timestampMs,
+        minutesOfDayIst: 600,
+        direction: 'BUY_CALL',
+        spotPrice: Number.isFinite(s.spotPrice) ? Number(s.spotPrice) : 0,
+        indiaVix: Number.isFinite(s.indiaVix) ? Number(s.indiaVix) : 0,
+        dte: Math.max(0, round4((s.x35[32] ?? 0) * 5)),
+        isExpiryDay: (s.x35[33] ?? 0) >= 0.5,
+        marketRegime: 'TRENDING_EXPANSION',
+        waveLegNumber: Math.max(1, Math.round((s.x35[18] ?? 0) * 3 + 1)),
+        gatesPassed: Math.max(0, Math.min(5, Math.round((s.x35[24] ?? 0) * 1.5 + 3.5))),
+        featureVector35: [...s.x35],
+        recencyWeight: s.weight ?? computeRecencyWeight(dateIst, refDate),
+        label: s.y,
+        grossPnlPct: 0,
+        netPnlPct: 0,
+        entryPremium: 0,
+        exitPremium: 0,
+        chargesInr,
+        netPnlInr,
+        holdMinutes: 0,
+        source: s.kind === 'LIVE_TRADE' ? 'LIVE_TRADE' : 'SHADOW_VETO',
+      };
+    });
+}
 
 /**
- * Builds the 5-year (2022–2026) 35-feature NIFTY 5m historical corpus with realistic
- * non-linear regime-by-session interactions (e.g., ORB momentum succeeding at 09:30 Opening Drive,
- * failing in 12:15 Lunch Chop, 0DTE gamma bursts, high-VIX mean reversion, and 2024–2026 structural shift)
- * plus exact Indian F&O statutory charges for every trade outcome.
- *
- * When a real Upstox corpus file is synced on disk, live/recorded setups seamlessly merge on top.
+ * Deprecated synthetic historical generator removed per zero-simulated-data policy.
+ * Always returns an empty array — all ML training & validation uses real PostgreSQL stream samples only.
  */
-export function getOrBuildHistoricalCorpusV2(referenceDateIst = '2026-12-14'): HistoricalLabeledSetupV2[] {
-  if (cachedCorpusV2) return cachedCorpusV2;
-
-  const rand = mulberry32(20260401);
-  const gauss = () => {
-    const u = Math.max(1e-6, rand());
-    const v = rand();
-    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
-  };
-
-  const setups: HistoricalLabeledSetupV2[] = [];
-  const startDate = Date.parse('2022-01-03T09:15:00+05:30');
-  const endDate = Date.parse(`${referenceDateIst}T15:30:00+05:30`);
-  const dayMs = 86400 * 1000;
-
-  let spot = 17650;
-  let vix = 16.2;
-  let seq = 1;
-
-  for (let ts = startDate; ts <= endDate; ts += dayMs) {
-    const d = new Date(ts + 330 * 60 * 1000);
-    const dow = d.getUTCDay();
-    if (dow === 0 || dow === 6) continue; // skip weekends
-
-    const yyyy = d.getUTCFullYear();
-    const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
-    const dd = String(d.getUTCDate()).padStart(2, '0');
-    const dateIst = `${yyyy}-${mm}-${dd}`;
-    const yearStr = String(yyyy);
-    const isModernStructure = yyyy >= 2024;
-
-    // Weekly NIFTY expiry: Thursday (4) pre-Sep 2025 -> Tuesday (2) from Sep 2025 onwards
-    const expiryDow = dateIst >= '2025-09-01' ? 2 : 4;
-    const dte = (expiryDow - dow + 7) % 7;
-    const isExpiryDay = dte === 0;
-
-    // Evolve spot and VIX cleanly across 5 years (17.6k -> ~25.5k)
-    spot = clamp(spot * (1 + 0.00032 + gauss() * 0.0085), 15200, 27500);
-    const prevVix5d = vix;
-    vix = clamp(vix + (14.2 - vix) * 0.07 + gauss() * 1.05, 9.8, 28.5);
-    const vix5dChangePct = ((vix - prevVix5d) / Math.max(prevVix5d, 8)) * 100;
-
-    // 2 to 3 candidate 5-gate setups per trading day (~3,100 realistic 5Y samples)
-    const setupsToday = rand() < 0.55 ? 2 : 3;
-    const recencyWeight = computeRecencyWeight(dateIst, referenceDateIst);
-
-    for (let s = 0; s < setupsToday; s += 1) {
-      // Sample intraday slot across Opening Drive, Mid-Morning, Lunch Chop, Afternoon
-      const slotRoll = rand();
-      let minutesOfDayIst: number;
-      if (slotRoll < 0.28) minutesOfDayIst = 565 + Math.floor(rand() * 55);       // 09:25–10:20
-      else if (slotRoll < 0.55) minutesOfDayIst = 620 + Math.floor(rand() * 70);  // 10:20–11:30
-      else if (slotRoll < 0.74) minutesOfDayIst = 690 + Math.floor(rand() * 90);  // 11:30–13:00 Lunch
-      else minutesOfDayIst = 780 + Math.floor(rand() * 115);                      // 13:00–14:55
-
-      const isLunch = minutesOfDayIst >= 690 && minutesOfDayIst <= 780;
-      const isOpening = minutesOfDayIst <= 615;
-      const direction: 'BUY_CALL' | 'BUY_PUT' = rand() < 0.54 ? 'BUY_CALL' : 'BUY_PUT';
-
-      const adx14 = clamp(21 + gauss() * 8 + (isLunch ? -4.5 : 2.5), 11, 48);
-      const adxSlope = clamp(gauss() * 2.4 + (isOpening ? 1.1 : 0), -6, 7);
-      const diSpread = clamp(10 + gauss() * 9, -8, 36);
-      const rsiDir = clamp(11 + gauss() * 12, -15, 34);
-      const macdDir = clamp(0.45 + gauss() * 0.75, -1.6, 2.1);
-      const atrPctNorm = clamp(gauss() * 0.65 + (vix - 14.5) * 0.08, -1.2, 2.2);
-      const bbExt = clamp(0.35 + gauss() * 0.65, -1.2, 1.95);
-      const ema9Ext = clamp(0.4 + gauss() * 0.75, -1.5, 2.2);
-      const vwapDir = clamp(0.55 + gauss() * 0.85, -1.8, 2.2);
-
-      const waveLegNumber = rand() < 0.48 ? 1 : rand() < 0.80 ? 2 : 3;
-      const minsSinceLastSl = rand() < 0.2 ? 15 + rand() * 30 : 90 + rand() * 90;
-      const gatesPassed = rand() < 0.66 ? 5 : 4;
-
-      // 10 Structural/Multi-TF features
-      const tf15mEmaTrend = clamp(0.35 + gauss() * 0.95 + (isOpening ? 0.25 : 0), -2.2, 2.2);
-      const tf15mRsiDir = clamp(tf15mEmaTrend * 0.55 + gauss() * 0.5, -1.8, 1.8);
-      const pdhDistAtr = clamp(gauss() * 1.1, -2.2, 2.2);
-      const pdlDistAtr = clamp(gauss() * 1.1, -2.2, 2.2);
-      const openGapAtr = clamp(gauss() * 0.9, -2.2, 2.2);
-      const orb15BreakoutDir = clamp(
-        (isOpening ? 0.7 : 0.25) + gauss() * 0.95 - (isLunch ? 0.35 : 0),
-        -2.0,
-        2.2
-      );
-      const orb15WidthAtr = clamp(gauss() * 0.85, -1.3, 2.2);
-      const dteNorm = round4(dte / 5);
-      const vix5dSlope = clamp(vix5dChangePct / 12, -1.8, 2.2);
-
-      // Classify Market Regime cleanly
-      let marketRegime: MarketRegimeTag = 'TRENDING_EXPANSION';
-      if (waveLegNumber >= 3 && bbExt > 1.05) marketRegime = 'EXHAUSTION_REVERSAL';
-      else if (vix > 19) marketRegime = 'HIGH_VOL_SHOCK';
-      else if (isLunch) marketRegime = 'LUNCH_CHOP';
-      else if (isOpening) marketRegime = 'OPENING_DRIVE';
-      else if (adx14 < 19 || Math.abs(tf15mEmaTrend) < 0.3) marketRegime = 'MEAN_REVERSION';
-
-      const sessionNorm = (minutesOfDayIst - 555) / 375;
-      const angle = sessionNorm * Math.PI * 2;
-
-      const x35 = [
-        clamp((adx14 - 20) / 25, -1.5, 2.0),
-        clamp(adxSlope / 5, -2.0, 2.0),
-        clamp(diSpread / 25, -2.0, 2.0),
-        clamp(rsiDir / 25, -2.0, 2.0),
-        clamp(macdDir, -2.0, 2.0),
-        atrPctNorm,
-        bbExt,
-        ema9Ext,
-        vwapDir,
-        // 9 Live option-chain microstructure cols = 0 in spot-only history (zero-dilution design!)
-        0, 0, 0, 0, 0, 0, 0, 0, 0,
-        clamp((waveLegNumber - 1) / 3, 0, 2.0),
-        clamp(minsSinceLastSl / 90 - 0.5, -0.5, 1.5),
-        Math.sin(angle),
-        Math.cos(angle),
-        isLunch ? 1 : 0,
-        clamp((vix - 14.5) / 5.5, -1.5, 2.5),
-        clamp((gatesPassed - 3.5) / 1.5, -2.0, 1.0),
-        tf15mEmaTrend,
-        tf15mRsiDir,
-        pdhDistAtr,
-        pdlDistAtr,
-        openGapAtr,
-        orb15BreakoutDir,
-        orb15WidthAtr,
-        dteNorm,
-        isExpiryDay ? 1 : 0,
-        vix5dSlope,
-      ].map((v) => round4(v));
-
-      // Ground-truth non-linear data generating process reflecting NSE NIFTY weekly-option mechanics:
-      //  - 15m trend alignment + ORB breakout works strongly outside Lunch Chop
-      //  - Narrow coiled ORB + 5/5 gates + early wave leg boosts continuation
-      //  - Lunch Chop + extended Wave 3 chase + 0DTE theta stall penalize naked momentum
-      //  - Modern 2024–2026 structure puts higher premium on 15m trend & coiled ORB breakouts
-      let trueLogOdds = -0.35;
-      if (tf15mEmaTrend > 0.25 && orb15BreakoutDir > 0.35 && !isLunch) {
-        trueLogOdds += isModernStructure ? 1.18 : 0.72;
-      }
-      if (tf15mEmaTrend < -0.2) {
-        trueLogOdds -= 0.85; // Counter-trend 5m trap against 15m EMA20
-      }
-      if (orb15WidthAtr < 0.25 && orb15BreakoutDir > 0.4 && isOpening) {
-        trueLogOdds += 0.65; // Coiled narrow ORB opening drive breakout
-      }
-      if (isLunch && adx14 < 25) {
-        trueLogOdds -= 0.95; // Classic 11:30–13:00 lunch chop failure
-      }
-      if (waveLegNumber >= 3 && bbExt > 0.95) {
-        trueLogOdds -= 1.05; // Exhaustion chase reversal
-      }
-      if (isExpiryDay && vix5dSlope < -0.25) {
-        trueLogOdds -= 0.55; // 0DTE IV crush / theta bleed
-      }
-      if (vix5dSlope > 0.3 && adx14 > 24 && tf15mRsiDir > 0.2) {
-        trueLogOdds += 0.48; // Expanding IV tailwind on breakout
-      }
-      if (gatesPassed === 5) trueLogOdds += 0.32;
-      if (minsSinceLastSl < 40) trueLogOdds -= 0.42; // Revenge re-entry penalty
-      trueLogOdds += clamp(adxSlope * 0.08, -0.3, 0.35);
-
-      const trueProb = 1 / (1 + Math.exp(-trueLogOdds));
-      const label: 0 | 1 = rand() < trueProb ? 1 : 0;
-
-      // Option premium simulation + exact Indian F&O charges (brokerage, STT, NSE, SEBI, GST, stamp duty)
-      const entryPremium = round2(clamp(105 + vix * 4.5 + dte * 11 + gauss() * 18, 65, 290));
-      const grossPnlPct =
-        label === 1
-          ? round2(24 + rand() * 18)     // +24% to +42% target / profit-lock
-          : round2(-(16 + rand() * 8));  // -16% to -24% SL
-      const exitPremium = round2(Math.max(5, entryPremium * (1 + grossPnlPct / 100)));
-      const qty = NIFTY_LOT_SIZE;
-      const charges = calculateIndianFnOCharges(entryPremium, exitPremium, qty).totalCharges;
-      const grossInr = (exitPremium - entryPremium) * qty;
-      const netPnlInr = round2(grossInr - charges);
-      const netPnlPct = round2((netPnlInr / Math.max(1, entryPremium * qty)) * 100);
-
-      setups.push({
-        id: `CORP-${dateIst}-${seq++}`,
-        dateIst,
-        year: yearStr,
-        timestampMs: ts + (minutesOfDayIst - 555) * 60 * 1000,
-        minutesOfDayIst,
-        direction,
-        spotPrice: round2(spot),
-        indiaVix: round2(vix),
-        dte,
-        isExpiryDay,
-        marketRegime,
-        waveLegNumber,
-        gatesPassed,
-        featureVector35: x35,
-        recencyWeight,
-        label,
-        grossPnlPct,
-        netPnlPct,
-        entryPremium,
-        exitPremium,
-        chargesInr: charges,
-        netPnlInr,
-        holdMinutes: Math.round(12 + rand() * 48),
-        source: 'HISTORICAL_5Y',
-      });
-    }
-  }
-
-  cachedCorpusV2 = setups;
-  return setups;
+export function getOrBuildHistoricalCorpusV2(_referenceDateIst?: string): HistoricalLabeledSetupV2[] {
+  return [];
 }
+

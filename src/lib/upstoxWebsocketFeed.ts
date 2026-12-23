@@ -857,6 +857,11 @@ export class UpstoxWebsocketFeed {
 
     socket.on('unexpected-response', (_req, res) => {
       const status = res.statusCode ?? 0;
+      try {
+        res.resume();
+      } catch {
+        // ignore drain errors
+      }
       if (status === 401) {
         const failedToken = this.accessToken;
         this.disconnectOnTokenExpired('WebSocket unexpected HTTP 401 Unauthorized');
@@ -879,6 +884,7 @@ export class UpstoxWebsocketFeed {
         return;
       }
 
+      this.closeSocketOnly();
       this.connected = false;
       this.disconnectedSinceMs = this.disconnectedSinceMs ?? Date.now();
       this.lastError = `WebSocket unexpected HTTP ${status || 'error'}`;
@@ -1131,29 +1137,31 @@ export class UpstoxWebsocketFeed {
   }
 
   private closeSocketOnly(): void {
-    if (this.ws) {
+    const socket = this.ws;
+    this.ws = null;
+    if (!socket) return;
+    try {
+      socket.removeAllListeners();
+      // Attach a no-op error listener on the retiring socket so async close/abort errors
+      // (e.g. closing a CONNECTING socket after HTTP 403) never emit an uncaughtException.
+      socket.on('error', () => {
+        // Intentionally ignored on retiring socket
+      });
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.close();
+      } else if (
+        socket.readyState === WebSocket.CONNECTING ||
+        socket.readyState === WebSocket.CLOSING
+      ) {
+        socket.terminate();
+      }
+    } catch {
       try {
-        this.ws.removeAllListeners();
-        this.ws.close();
+        socket.terminate();
       } catch {
         // ignore
       }
-      this.ws = null;
     }
-  }
-
-  /**
-   * Deprecated simulated mode removed per zero-dummy-data architecture.
-   * Cleanly pauses live polling without injecting any fabricated ticks.
-   */
-  switchToSimulated(): WebSocketFeedStatus {
-    return this.pauseForMarketClose(
-      'Simulated feed disabled — live real-stream data only (08:30–15:50 IST)'
-    );
-  }
-
-  simulateStaleFeedForTest(staleSeconds = 6): void {
-    this.lastTickMs = Date.now() - staleSeconds * 1000;
   }
 
   getStatus(): WebSocketFeedStatus {

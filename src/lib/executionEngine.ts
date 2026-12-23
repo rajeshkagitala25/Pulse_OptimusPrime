@@ -99,8 +99,6 @@ export interface ExecutionOrderRequest {
   spreadOffsetPts?: number | null;
   /** Optional Upstox access token (only used when executionMode is SEMI_AUTO/LIVE and explicitly unlocked) */
   upstoxAccessToken?: string | null;
-  /** Optional simulated ask drift % during chase testing in PAPER mode */
-  simulatedChaseDriftPct?: number;
 }
 
 export interface ExecutionOrderResponse {
@@ -333,6 +331,7 @@ export class ExecutionEngine {
   private consecutiveFullSlCount = 0;
   private consecutiveSlippageBreachCount = 0;
   private dailyRealizedLossInr = 0;
+  private readonly inFlightSymbols = new Set<string>();
 
   private shadowVetoSummary: ShadowVetoAuditSummary = {
     totalVetoes: 0,
@@ -364,8 +363,178 @@ export class ExecutionEngine {
     this.onStateChanged?.();
   }
 
+  /**
+   * Replaces shadow veto scorecard metrics with verified PostgreSQL `counterfactual_outcomes` totals.
+   */
+  setShadowVetoSummary(summary: Partial<ShadowVetoAuditSummary>): void {
+    const nextTotal =
+      typeof summary.totalVetoes === 'number' && Number.isFinite(summary.totalVetoes)
+        ? Math.max(this.shadowVetoSummary.totalVetoes, Math.round(summary.totalVetoes))
+        : this.shadowVetoSummary.totalVetoes;
+    this.shadowVetoSummary = {
+      ...this.shadowVetoSummary,
+      ...summary,
+      totalVetoes: nextTotal,
+    };
+  }
+
+  /**
+   * Returns total worst-case open risk across all currently OPEN positions today (at their current SL).
+   * Positions whose SL has already trailed above entry contribute ₹0 remaining risk.
+   */
+  getOpenRiskExposureInr(dateIst?: string): number {
+    const targetDate = dateIst ?? getIstDateString();
+    let total = 0;
+    for (const a of this.audits) {
+      if (a.status !== 'OPEN' || a.dateIst !== targetDate) continue;
+      const sl =
+        typeof a.stopLossPrice === 'number' && Number.isFinite(a.stopLossPrice)
+          ? a.stopLossPrice
+          : typeof a.initialStopLoss === 'number' && Number.isFinite(a.initialStopLoss)
+          ? a.initialStopLoss
+          : a.fillPrice * 0.82;
+      const perUnitRisk = Math.max(0, a.fillPrice - sl);
+      total += perUnitRisk * Math.max(0, a.quantity);
+    }
+    return round2(total);
+  }
+
+  /**
+   * Returns timestamp (ms) of the most recent SL_HIT today (optionally filtered by direction).
+   */
+  getLastSlTimestampMs(direction?: 'BUY_CALL' | 'BUY_PUT', dateIst?: string): number | null {
+    const targetDate = dateIst ?? getIstDateString();
+    let latestMs: number | null = null;
+    for (const a of this.audits) {
+      if (a.dateIst !== targetDate || a.status !== 'SL_HIT') continue;
+      if (direction && a.direction !== direction) continue;
+      const ts = Date.parse(a.exitTimestamp || a.timestamp);
+      if (Number.isFinite(ts) && (latestMs === null || ts > latestMs)) {
+        latestMs = ts;
+      }
+    }
+    return latestMs;
+  }
+
+  /**
+   * Counts consecutive trailing SL_HIT exits today for a given direction (resets on a winning trade).
+   */
+  getConsecutiveDirectionalSlCount(direction: 'BUY_CALL' | 'BUY_PUT', dateIst?: string): number {
+    const targetDate = dateIst ?? getIstDateString();
+    const resolved = this.audits
+      .filter(
+        (a) =>
+          a.dateIst === targetDate &&
+          a.direction === direction &&
+          (a.status === 'TARGET_HIT' ||
+            a.status === 'SL_HIT' ||
+            a.status === 'TRAIL_PROFIT' ||
+            a.status === 'EOD_FLAT')
+      )
+      .sort(
+        (a, b) =>
+          (Date.parse(b.exitTimestamp || b.timestamp) || 0) -
+          (Date.parse(a.exitTimestamp || a.timestamp) || 0)
+      );
+    let streak = 0;
+    for (const r of resolved) {
+      if (r.status === 'SL_HIT' && r.netPnlInr < 0) {
+        streak += 1;
+      } else {
+        break;
+      }
+    }
+    return streak;
+  }
+
+  /**
+   * Deterministically reconciles daily loss, consecutive full SLs, and paused kill-switch state
+   * from today's settled `orders_audit` rows so container restarts can NEVER silently clear a breached cap.
+   */
+  reconcileDailyCountersFromTodayAudits(todayIst = getIstDateString()): boolean {
+    const resolvedAsc = this.audits
+      .filter(
+        (a) =>
+          a.dateIst === todayIst &&
+          (a.status === 'TARGET_HIT' ||
+            a.status === 'SL_HIT' ||
+            a.status === 'TRAIL_PROFIT' ||
+            a.status === 'EOD_FLAT')
+      )
+      .sort(
+        (a, b) =>
+          (Date.parse(a.exitTimestamp || a.timestamp) || 0) -
+          (Date.parse(b.exitTimestamp || b.timestamp) || 0)
+      );
+
+    let computedLoss = 0;
+    let computedStreak = 0;
+    for (const r of resolvedAsc) {
+      if (r.netPnlInr < 0) {
+        computedLoss += Math.abs(r.netPnlInr);
+      }
+      if (r.status === 'SL_HIT') {
+        computedStreak += 1;
+      } else if (r.netPnlInr > 0) {
+        computedStreak = 0;
+      }
+    }
+
+    let changed = false;
+    const roundedLoss = round2(computedLoss);
+    if (roundedLoss > this.dailyRealizedLossInr) {
+      this.dailyRealizedLossInr = roundedLoss;
+      changed = true;
+    }
+    if (computedStreak > this.consecutiveFullSlCount) {
+      this.consecutiveFullSlCount = computedStreak;
+      changed = true;
+    }
+
+    const wasPaused = this.paused;
+    this.evaluateKillSwitchesAfterEvent();
+    if (this.paused !== wasPaused) {
+      changed = true;
+    }
+    return changed;
+  }
+
   setStateChangeListener(listener: () => void): void {
     this.onStateChanged = listener;
+  }
+
+  /**
+   * Returns true if the given underlying symbol already has an OPEN position
+   * on the specified IST date (default today) or an order currently in flight.
+   */
+  hasOpenPositionForSymbol(symbol: string, dateIst?: string): boolean {
+    const sym = symbol.trim().toUpperCase();
+    if (!sym) return false;
+    if (this.inFlightSymbols.has(sym)) return true;
+    const targetDate = dateIst ?? getIstDateString();
+    return this.audits.some(
+      (a) =>
+        a.status === 'OPEN' &&
+        a.dateIst === targetDate &&
+        a.symbol.trim().toUpperCase() === sym
+    );
+  }
+
+  getLastClosedExitForSymbol(symbol: string, dateIst?: string): ExecutionAuditRecord | null {
+    const sym = symbol.trim().toUpperCase();
+    if (!sym) return null;
+    const targetDate = dateIst ?? getIstDateString();
+    return (
+      this.audits.find(
+        (a) =>
+          a.dateIst === targetDate &&
+          typeof a.symbol === 'string' &&
+          a.symbol.trim().toUpperCase() === sym &&
+          typeof a.status === 'string' &&
+          a.status !== 'OPEN' &&
+          !a.status.startsWith('ABORTED_')
+      ) ?? null
+    );
   }
 
   /**
@@ -563,6 +732,19 @@ export class ExecutionEngine {
         this.consecutiveFullSlCount = dc.consecutiveFullSlCount;
         mergedCounters = true;
       }
+      if (dc.paused && !this.paused) {
+        this.paused = true;
+        mergedCounters = true;
+      }
+      if (Array.isArray(dc.triggeredReasons)) {
+        for (const r of dc.triggeredReasons.slice(0, 10)) {
+          const reason = String(r);
+          if (reason && !this.triggeredReasons.includes(reason)) {
+            this.triggeredReasons.push(reason);
+            mergedCounters = true;
+          }
+        }
+      }
       if (
         dc.shadowVetoSummary &&
         typeof dc.shadowVetoSummary.totalVetoes === 'number' &&
@@ -571,6 +753,11 @@ export class ExecutionEngine {
         this.shadowVetoSummary = { ...this.shadowVetoSummary, ...dc.shadowVetoSummary };
         mergedCounters = true;
       }
+    }
+
+    // Single source of truth: always re-verify kill-switch state from today's settled orders_audit rows
+    if (this.reconcileDailyCountersFromTodayAudits(args.todayIst)) {
+      mergedCounters = true;
     }
 
     if (mergedAudits > 0 || mergedCounters) {
@@ -916,7 +1103,7 @@ export class ExecutionEngine {
       signalId: req.signalId,
     });
 
-    // 1. Idempotency Guard
+    // 1. Idempotency Guard (exact clientOrderId match)
     const existing = this.idempotencyLock.get(clientOrderId);
     if (existing) {
       return {
@@ -926,6 +1113,26 @@ export class ExecutionEngine {
         killSwitch: this.getKillSwitchState(),
       };
     }
+
+    // 1b. Atomic Per-Symbol Open-Position & In-Flight Guard (prevents stacking duplicate trades
+    // across concurrent ticks, workers, or post-restart hydration windows)
+    const normSym = req.symbol.trim().toUpperCase();
+    const existingOpen = this.audits.find(
+      (a) =>
+        a.status === 'OPEN' &&
+        a.dateIst === req.dateIst &&
+        a.symbol.trim().toUpperCase() === normSym
+    );
+    if (existingOpen || this.inFlightSymbols.has(normSym)) {
+      return {
+        accepted: false,
+        duplicateBlocked: true,
+        audit: existingOpen ?? this.audits[0],
+        killSwitch: this.getKillSwitchState(),
+      };
+    }
+    this.inFlightSymbols.add(normSym);
+    try {
 
     const spreadPct =
       req.signalPrice > 0 ? round3(((req.ask - req.bid) / req.signalPrice) * 100) : 9.9;
@@ -1032,6 +1239,18 @@ export class ExecutionEngine {
       return { accepted: false, duplicateBlocked: false, audit, killSwitch: this.getKillSwitchState() };
     }
 
+    // 2c. Open-Risk Portfolio Budget Check (realized loss + open SL exposure + proposed risk <= daily loss cap)
+    const maxDailyLossInr = this.capitalInr * (this.maxDailyLossPct / 100);
+    const openRiskInr = this.getOpenRiskExposureInr(req.dateIst);
+    const proposedRiskInr = Math.max(0, req.stopLossPts * sizing.quantity);
+    if (this.dailyRealizedLossInr + openRiskInr + proposedRiskInr > maxDailyLossInr * 1.15) {
+      const audit = makeAbortedAudit(
+        'ABORTED_KILL_SWITCH',
+        `Blocked by Daily Risk Budget: realized ₹${this.dailyRealizedLossInr.toFixed(0)} + open SL risk ₹${openRiskInr.toFixed(0)} + new ₹${proposedRiskInr.toFixed(0)} exceeds ${this.maxDailyLossPct}% cap (₹${maxDailyLossInr.toFixed(0)}).`
+      );
+      return { accepted: false, duplicateBlocked: false, audit, killSwitch: this.getKillSwitchState() };
+    }
+
     // 3. Bid-Ask Spread Gate (> 1.5% abort)
     if (spreadPct > 1.5) {
       const audit = makeAbortedAudit(
@@ -1041,23 +1260,26 @@ export class ExecutionEngine {
       return { accepted: false, duplicateBlocked: false, audit, killSwitch: this.getKillSwitchState() };
     }
 
-    // 4. Smart Limit-Chase Entry (Limit @ Ask + 0.05 -> Reprice up to 3x if drift <= 1.2%)
-    const driftPct = req.simulatedChaseDriftPct ?? 0.28;
+    // 4. Smart Limit-Chase Entry (Limit @ Ask + 0.05 -> Check live tick drift <= 1.2%)
+    const liveOptionTick = this.wsFeed.getTick(req.instrumentKey);
+    const liveAsk =
+      liveOptionTick && liveOptionTick.ask > 0 ? liveOptionTick.ask : req.ask;
+    const driftPct =
+      req.ask > 0 ? Math.max(0, round3(((liveAsk - req.ask) / req.ask) * 100)) : 0;
     let repriceAttempts = 0;
-    let limitPrice = round2(req.ask + 0.05);
+    let limitPrice = round2(liveAsk + 0.05);
 
     if (driftPct > 1.2) {
       repriceAttempts = 3;
       const audit = makeAbortedAudit(
         'ABORTED_EXCESSIVE_SLIPPAGE',
-        `Ask moved +${driftPct.toFixed(2)}% (> 1.2% chase limit) across 3 reprices — cancelled to protect fill quality.`
+        `Live ask moved +${driftPct.toFixed(2)}% (> 1.2% chase limit) — cancelled to protect fill quality.`
       );
       return { accepted: false, duplicateBlocked: false, audit, killSwitch: this.getKillSwitchState() };
     }
 
     if (driftPct > 0.35) {
       repriceAttempts = driftPct > 0.8 ? 2 : 1;
-      limitPrice = round2(req.ask * (1 + driftPct / 100) + 0.05);
     }
 
     const fillPrice = limitPrice;
@@ -1253,6 +1475,9 @@ export class ExecutionEngine {
       audit: record,
       killSwitch: this.getKillSwitchState(),
     };
+    } finally {
+      this.inFlightSymbols.delete(normSym);
+    }
   }
 
   /**
@@ -1341,6 +1566,7 @@ export class ExecutionEngine {
     exitPrice: number;
     exitStatus: 'TARGET_HIT' | 'SL_HIT' | 'TRAIL_PROFIT' | 'EOD_FLAT';
     forensicTag?: PostExitForensicCategory;
+    isFullSl?: boolean;
   }): Promise<ExecutionAuditRecord | null> {
     const rec = this.audits.find((a) => a.auditId === args.auditId);
     if (!rec || rec.status !== 'OPEN') return null;
@@ -1381,6 +1607,7 @@ export class ExecutionEngine {
     exitPrice: number;
     exitStatus: 'TARGET_HIT' | 'SL_HIT' | 'TRAIL_PROFIT' | 'EOD_FLAT';
     forensicTag?: PostExitForensicCategory;
+    isFullSl?: boolean;
   }): ExecutionAuditRecord | null {
     const rec = this.audits.find((a) => a.auditId === args.auditId);
     if (!rec || rec.status !== 'OPEN') return null;
@@ -1392,17 +1619,27 @@ export class ExecutionEngine {
     const gross = round2((args.exitPrice - rec.fillPrice) * rec.quantity);
     const net = round2(gross - charges.totalCharges);
 
+    // Honest exit labeling: a trailed exit that slipped into a net loss must NEVER be labeled TRAIL_PROFIT
+    const finalStatus: 'TARGET_HIT' | 'SL_HIT' | 'TRAIL_PROFIT' | 'EOD_FLAT' =
+      args.exitStatus === 'TRAIL_PROFIT' && net < 0 ? 'SL_HIT' : args.exitStatus;
+    const isSlGapThrough = args.exitStatus === 'TRAIL_PROFIT' && net < 0;
+
     rec.exitPrice = round2(args.exitPrice);
     rec.exitTimestamp = exitIso;
     rec.endTimeIst = exitTimeIst;
     rec.chargesBreakdown = charges;
     rec.grossPnlInr = gross;
     rec.netPnlInr = net;
-    rec.status = args.exitStatus;
-    rec.forensicTag = args.forensicTag ?? (args.exitStatus === 'SL_HIT' ? 'SL_WICK_OUT' : 'MONITORING');
-    rec.notes += ` | Cancelled resting SL (${rec.slOrderId}) before ${args.exitStatus} exit @ ₹${rec.exitPrice} (${exitTimeIst} IST).`;
+    rec.status = finalStatus;
+    rec.forensicTag =
+      args.forensicTag ?? (finalStatus === 'SL_HIT' ? 'SL_WICK_OUT' : 'MONITORING');
+    rec.notes += isSlGapThrough
+      ? ` | Cancelled resting SL (${rec.slOrderId}) before TRAIL_SL gap-through exit @ ₹${rec.exitPrice} (${exitTimeIst} IST; net loss ₹${Math.abs(net).toFixed(2)}).`
+      : ` | Cancelled resting SL (${rec.slOrderId}) before ${finalStatus} exit @ ₹${rec.exitPrice} (${exitTimeIst} IST).`;
 
-    if (args.exitStatus === 'SL_HIT') {
+    const countAsFullSl =
+      args.isFullSl !== undefined ? args.isFullSl && net < 0 : finalStatus === 'SL_HIT' && !isSlGapThrough;
+    if (countAsFullSl) {
       this.consecutiveFullSlCount += 1;
     } else if (net > 0) {
       this.consecutiveFullSlCount = 0;

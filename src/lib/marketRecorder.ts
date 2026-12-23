@@ -12,8 +12,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { calculateBlackScholes } from './quant.ts';
 import type { MarketArchiveMeta } from './hybridBrainTypes.ts';
+import type { OptionChainStrikeLive } from './optionBuyingAgent.ts';
 
 export interface RecordedStrikeQuote {
   strike: number;
@@ -70,16 +70,6 @@ function round3(v: number): number {
   return Number(v.toFixed(3));
 }
 
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
 function ensureArchiveDir(): void {
   if (!fs.existsSync(ARCHIVE_BASE_DIR)) {
     fs.mkdirSync(ARCHIVE_BASE_DIR, { recursive: true });
@@ -133,7 +123,7 @@ function computeArchiveMeta(dateIst: string, bars: readonly RecordedOptionChainB
     spotLow: round2(spotLow),
     spotClose: round2(spotClose),
     avgVix,
-    avgSpreadPct: spreadCount > 0 ? round2(spreadSum / spreadCount) : 0.35,
+    avgSpreadPct: spreadCount > 0 ? round2(spreadSum / spreadCount) : 0,
     approxBytes,
     storageKey: `market-archives/${dateIst}.json`,
     updatedAt: new Date().toISOString(),
@@ -141,8 +131,8 @@ function computeArchiveMeta(dateIst: string, bars: readonly RecordedOptionChainB
 }
 
 /**
- * Generates realistic ATM ± 6 strikes (13 strikes) using Black-Scholes Greeks,
- * volatility skew, real NSE tick-size bid/ask spreads (0.05 step), and intraday OI flows.
+ * Builds a 5-minute RecordedOptionChainBar strictly from REAL live Upstox option chain data
+ * (ATM ± 6 strikes). Never fabricates Black-Scholes premiums, OI, or PRNG spreads.
  */
 export function buildCompactOptionChainSnapshot(params: {
   dateIst: string;
@@ -157,58 +147,34 @@ export function buildCompactOptionChainSnapshot(params: {
   futuresVwap: number;
   futuresRvol: number;
   breadthPct: number;
-  seedOffset?: number;
+  liveStrikes?: readonly OptionChainStrikeLive[];
 }): RecordedOptionChainBar {
-  const rand = mulberry32(
-    Math.floor(params.spotClose * 10) + (params.seedOffset ?? 0) + params.timeIst.charCodeAt(3) * 131
-  );
   const atmStrike = Math.round(params.spotClose / 50) * 50;
-  const timeToExpiryYears = Math.max(0.15 / 365, params.dte / 365);
-  const baseIv = Math.max(0.08, params.indiaVix / 100);
+  const minStrike = atmStrike - 6 * 50;
+  const maxStrike = atmStrike + 6 * 50;
 
-  const strikes: RecordedStrikeQuote[] = [];
-  for (let offset = -6; offset <= 6; offset += 1) {
-    const strike = atmStrike + offset * 50;
-    const skew = offset < 0 ? Math.abs(offset) * 0.0045 : offset * 0.0025;
-    const ceIv = round3(baseIv + skew + (rand() - 0.5) * 0.004);
-    const peIv = round3(baseIv + skew * 1.15 + (rand() - 0.5) * 0.004);
-
-    const ceBs = calculateBlackScholes(params.spotClose, strike, Math.max(0.25, params.dte), ceIv * 100, 'CE');
-    const peBs = calculateBlackScholes(params.spotClose, strike, Math.max(0.25, params.dte), peIv * 100, 'PE');
-
-    const ceLtp = round2(Math.max(1.5, ceBs.premium));
-    const peLtp = round2(Math.max(1.5, peBs.premium));
-
-    // Realistic NSE liquidity spread: tightest at ATM (0.20%-0.45%), wider at wings
-    const spreadFrac = 0.0025 + Math.abs(offset) * 0.0008 + rand() * 0.0018;
-    const ceHalf = Math.max(0.05, Math.round((ceLtp * spreadFrac * 0.5) / 0.05) * 0.05);
-    const peHalf = Math.max(0.05, Math.round((peLtp * spreadFrac * 0.5) / 0.05) * 0.05);
-
-    const distWeight = Math.exp(-Math.abs(offset) * 0.28);
-    const ceOi = Math.round((1_200_000 + rand() * 2_400_000) * distWeight * (offset >= 0 ? 1.25 : 0.7));
-    const peOi = Math.round((1_200_000 + rand() * 2_400_000) * distWeight * (offset <= 0 ? 1.25 : 0.7));
-    const trendSign = params.breadthPct >= 0 ? 1 : -1;
-
-    strikes.push({
-      strike,
-      ceLtp,
-      ceBid: round2(Math.max(0.05, ceLtp - ceHalf)),
-      ceAsk: round2(ceLtp + ceHalf),
-      ceOi,
-      ceDeltaOi: Math.round((rand() - 0.45 - trendSign * 0.12) * 180_000 * distWeight),
-      ceIv: round2(ceIv * 100),
-      ceDelta: round3(ceBs.delta),
-      ceVolume: Math.round((800_000 + rand() * 1_900_000) * distWeight),
-      peLtp,
-      peBid: round2(Math.max(0.05, peLtp - peHalf)),
-      peAsk: round2(peLtp + peHalf),
-      peOi,
-      peDeltaOi: Math.round((rand() - 0.45 + trendSign * 0.14) * 180_000 * distWeight),
-      peIv: round2(peIv * 100),
-      peDelta: round3(peBs.delta),
-      peVolume: Math.round((800_000 + rand() * 1_900_000) * distWeight),
-    });
-  }
+  const strikes: RecordedStrikeQuote[] = (params.liveStrikes ?? [])
+    .filter((s) => s.strike >= minStrike && s.strike <= maxStrike && (s.ceLtp > 0 || s.peLtp > 0))
+    .sort((a, b) => a.strike - b.strike)
+    .map((s) => ({
+      strike: s.strike,
+      ceLtp: round2(s.ceLtp),
+      ceBid: round2(s.ceBid > 0 ? s.ceBid : s.ceLtp),
+      ceAsk: round2(s.ceAsk > 0 ? s.ceAsk : s.ceLtp),
+      ceOi: Math.round(s.ceOi),
+      ceDeltaOi: Math.round(s.ceChangeOi),
+      ceIv: round2(s.ceIv),
+      ceDelta: round3(s.ceDelta),
+      ceVolume: Math.round(s.ceVolume),
+      peLtp: round2(s.peLtp),
+      peBid: round2(s.peBid > 0 ? s.peBid : s.peLtp),
+      peAsk: round2(s.peAsk > 0 ? s.peAsk : s.peLtp),
+      peOi: Math.round(s.peOi),
+      peDeltaOi: Math.round(s.peChangeOi),
+      peIv: round2(s.peIv),
+      peDelta: round3(s.peDelta),
+      peVolume: Math.round(s.peVolume),
+    }));
 
   return {
     timestampIso: `${params.dateIst}T${params.timeIst}:00+05:30`,
@@ -222,8 +188,8 @@ export function buildCompactOptionChainSnapshot(params: {
     futuresLtp: round2(params.spotClose + params.futuresBasis),
     futuresVwap: round2(params.futuresVwap),
     futuresRvol: round2(params.futuresRvol),
-    futuresBasis: round2(params.futuresBasis),
     breadthPct: round2(params.breadthPct),
+    futuresBasis: round2(params.futuresBasis),
     dte: round2(params.dte),
     atmStrike,
     strikes,

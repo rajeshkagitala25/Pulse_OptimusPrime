@@ -374,7 +374,30 @@ export function computeReal5mIndicators(
   const recentVols = bars5m.slice(-20).map((b) => b.volume).filter((v) => v > 0);
   const avgVol = recentVols.length > 0 ? recentVols.reduce((s, v) => s + v, 0) / recentVols.length : 0;
   const latestVol = bars5m[n - 1].volume;
-  const rvol = avgVol > 0 ? clamp(latestVol / avgVol, 0.3, 3.5) : 1.0;
+  let rvol: number;
+  if (avgVol > 0) {
+    rvol = clamp(latestVol / avgVol, 0.3, 3.5);
+  } else {
+    // Cash spot indices (NIFTY, BANKNIFTY, SENSEX) carry volume=0 in Upstox spot candles.
+    // Derive real relative participation from actual 5m True-Range expansion vs trailing 20-bar
+    // baseline TR plus directional displacement from session VWAP (100% real OHLC data).
+    const baselineSlice = trArr.slice(Math.max(1, n - 21), Math.max(2, n - 1)).filter((v) => v > 0);
+    const baselineTr =
+      baselineSlice.length > 0
+        ? baselineSlice.reduce((s, v) => s + v, 0) / baselineSlice.length
+        : atr14;
+    const latestTr = trArr[n - 1] > 0 ? trArr[n - 1] : atr14;
+    const recent3TrSlice = trArr.slice(Math.max(1, n - 3), n).filter((v) => v > 0);
+    const meanRecent3Tr =
+      recent3TrSlice.length > 0
+        ? recent3TrSlice.reduce((s, v) => s + v, 0) / recent3TrSlice.length
+        : latestTr;
+    const trExpansion =
+      baselineTr > 1e-6 ? (0.55 * latestTr + 0.45 * meanRecent3Tr) / baselineTr : 1.0;
+    const vwapAtrDist = Math.abs(latestSpot - vwap) / Math.max(0.5, atr14);
+    const trendExpansionBoost = adx14 >= 24 && vwapAtrDist >= 1.0 ? Math.min(0.45, (vwapAtrDist - 0.8) * 0.22) : 0;
+    rvol = clamp(trExpansion + trendExpansionBoost, 0.45, 3.0);
+  }
 
   return {
     barsCount: bars5m.length,
@@ -419,8 +442,9 @@ export class LiveMarketIntelligenceService {
   private readonly lastCandleHydrateMs = new Map<string, number>();
   private readonly candleCloseListeners = new Set<(symbol: string, bars: readonly OHLCBar[]) => void>();
 
-  // Short-TTL (5s) live option quote cache per symbol + direction
+  // Live option quote cache (15s TTL) + in-flight request deduplication per symbol + strike
   private readonly optionQuoteCache = new Map<string, LiveOptionQuoteSnapshot>();
+  private readonly optionQuoteInFlight = new Map<string, Promise<LiveOptionQuoteSnapshot | null>>();
   private readonly prevOptionOiByKey = new Map<string, number>();
 
   // Upstox instrument key map for historical candle fetching (uses official ISINs for stocks)
@@ -627,10 +651,41 @@ export class LiveMarketIntelligenceService {
 
     const cacheKey = `${spec.symbol.toUpperCase()}:${optionType}:${primary.strike}`;
     const cached = this.optionQuoteCache.get(cacheKey);
-    if (cached && Date.now() - cached.fetchedAtMs < 5_000) {
+    if (cached && Date.now() - cached.fetchedAtMs < 15_000) {
       return cached;
     }
 
+    const existingInFlight = this.optionQuoteInFlight.get(cacheKey);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
+
+    const fetchPromise = this.fetchLiveOptionQuoteInternal(
+      token,
+      spec,
+      spotPrice,
+      optionType,
+      atr14,
+      primary,
+      cacheKey,
+      cached
+    ).finally(() => {
+      this.optionQuoteInFlight.delete(cacheKey);
+    });
+    this.optionQuoteInFlight.set(cacheKey, fetchPromise);
+    return fetchPromise;
+  }
+
+  private async fetchLiveOptionQuoteInternal(
+    token: string,
+    spec: MultiAssetSpec,
+    spotPrice: number,
+    optionType: 'CE' | 'PE',
+    atr14: number,
+    primary: ResolvedLiveOptionContract,
+    cacheKey: string,
+    cached: LiveOptionQuoteSnapshot | undefined
+  ): Promise<LiveOptionQuoteSnapshot | null> {
     // Gather ATM ± 2 CE & PE real keys from the active expiry so we compute true PCR & OI wall room
     const sym = spec.symbol.toUpperCase();
     const contracts = this.optionContractsBySymbol.get(sym) ?? [];
@@ -647,8 +702,11 @@ export class LiveMarketIntelligenceService {
       keysToFetch.add(c.instrumentKey);
     }
 
-    try {
-      const query = encodeURIComponent(Array.from(keysToFetch).join(','));
+    const fetchQuoteMap = async (keys: string[]): Promise<{
+      status: number;
+      dataMap: Record<string, UpstoxQuoteApiRow>;
+    } | null> => {
+      const query = encodeURIComponent(keys.join(','));
       const res = await fetch(`https://api.upstox.com/v2/market-quote/quotes?instrument_key=${query}`, {
         method: 'GET',
         headers: {
@@ -657,15 +715,27 @@ export class LiveMarketIntelligenceService {
         },
         signal: AbortSignal.timeout(5_000),
       });
-
       if (res.status === 401) {
         this.onUnauthorized401?.('LIVE_OPTION_QUOTES', 'HTTP 401 on /v2/market-quote/quotes for option leg');
-        return null;
+        return { status: 401, dataMap: {} };
       }
-      if (!res.ok) return null;
-
+      if (!res.ok) return { status: res.status, dataMap: {} };
       const payload = (await res.json()) as { data?: Record<string, UpstoxQuoteApiRow> };
-      const dataMap = payload?.data ?? {};
+      return { status: res.status, dataMap: payload?.data ?? {} };
+    };
+
+    try {
+      let result = await fetchQuoteMap(Array.from(keysToFetch));
+      if (result?.status === 401) return null;
+
+      // Retry once after a brief backoff with a lightweight 1-key primary request on 429/5xx bursts
+      if (!result || result.status !== 200 || Object.keys(result.dataMap).length === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        result = await fetchQuoteMap([primary.instrumentKey]);
+        if (result?.status === 401) return null;
+      }
+
+      const dataMap = result?.status === 200 ? result.dataMap : {};
       const allRows = Object.values(dataMap);
 
       const findRow = (key: string): UpstoxQuoteApiRow | undefined => {
@@ -679,7 +749,13 @@ export class LiveMarketIntelligenceService {
 
       const primaryRow = findRow(primary.instrumentKey);
       const ltp = Number(primaryRow?.last_price ?? 0);
-      if (!Number.isFinite(ltp) || ltp <= 0) return null;
+      if (!Number.isFinite(ltp) || ltp <= 0) {
+        // If Upstox transiently rate-limited, keep a very recent (<30s) real broker quote rather than dropping to null
+        if (cached && Date.now() - cached.fetchedAtMs < 30_000) {
+          return cached;
+        }
+        return null;
+      }
 
       const topBid = Number(primaryRow?.depth?.buy?.[0]?.price ?? 0);
       const topAsk = Number(primaryRow?.depth?.sell?.[0]?.price ?? 0);

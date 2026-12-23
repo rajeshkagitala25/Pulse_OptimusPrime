@@ -35,11 +35,11 @@ import type {
   CounterfactualOutcomeInput,
 } from '../db/postgresRepository.ts';
 import type { MultiAssetSpec } from '../core/v2Types.ts';
-import { extractFeatureVector35 } from './historicalMlCorpus.ts';
+import { buildRealCorpusFromLiveSamples, extractFeatureVector35 } from './historicalMlCorpus.ts';
 import {
   predictTwoSpecialistBrainV2,
+  runServerGeminiDecisionCheck,
   runServerGeminiEodReflection,
-  trainSpecialistBMicrostructure,
   trainTwoSpecialistBrainV2,
 } from './hybridBrain.ts';
 import { runRollingWalkForwardBenchmark } from './mlBenchmarkFramework.ts';
@@ -57,6 +57,7 @@ import {
   LiveMarketIntelligenceService,
   type LiveOptionQuoteSnapshot,
 } from './liveMarketIntelligence.ts';
+import { fetchUpstoxLiveOptionChain } from './upstoxOptionChain.ts';
 import { runRealOptionChainReplay, type RealChainReplayReport } from './realOptionBacktester.ts';
 import { computeForensicSlCalibration, evaluateRegimePlaybook } from './positionSizing.ts';
 import type { ExecutionEngine } from './executionEngine.ts';
@@ -217,8 +218,10 @@ interface ManagedOpenPosition {
   auditId: string;
   symbol: string;
   group: OrchestratorAssetGroup;
+  direction: 'BUY_CALL' | 'BUY_PUT';
   contract: string;
   instrumentKey: string;
+  quantity: number;
   entryPrice: number;
   stopLossPrice: number;
   targetPrice: number;
@@ -232,7 +235,7 @@ export interface AutonomousDaemonDeps {
   wsFeed: UpstoxWebsocketFeed;
   executionEngine: ExecutionEngine;
   marketRecorder: MarketOptionChainRecorder;
-  corpusV2: readonly HistoricalLabeledSetupV2[];
+  getRealCorpusV2: () => readonly HistoricalLabeledSetupV2[];
   seedLiveMicroSamples: Array<{
     x35: number[];
     y: 0 | 1;
@@ -273,12 +276,22 @@ export interface AutonomousDaemonDeps {
   onDecisionEventsChanged?: (events: AutonomousDecisionEvent[]) => void;
   onEodReportReady?: (summary: string) => Promise<void> | void;
   onAiDecisionEvaluated?: (decision: AiDecisionLogInput) => Promise<number | null>;
+  onAiDecisionShadowAudit?: (patch: {
+    decisionId: string;
+    rationaleSuffix: string;
+  }) => Promise<void> | void;
   onCounterfactualOutcome?: (outcome: CounterfactualOutcomeInput) => Promise<void>;
   onEnsurePostgresReady?: () => Promise<void>;
+  getRealPgCorpus?: () => readonly HistoricalLabeledSetupV2[];
+  onRefreshShadowVetoSummary?: () => Promise<void> | void;
 }
 
-const MAX_CONCURRENT_POSITIONS = 6; // NIFTY + BANKNIFTY + SENSEX + up to 3 uncorrelated Top 10 stocks simultaneously
-const MAX_TOP10_CONCURRENT_POSITIONS = 3;
+const MAX_CONCURRENT_POSITIONS = 3; // Strict risk discipline: max 3 total open legs (prevents simultaneous 6-leg wipeouts)
+const MAX_TOP10_CONCURRENT_POSITIONS = 2;
+const MAX_SAME_DIRECTION_POSITIONS = 2; // Max 2 correlated CE or PE positions across ALL assets
+const MAX_SAME_DIRECTION_INDICES = 1; // Never stack NIFTY + BANKNIFTY + SENSEX in the exact same direction
+const WIDE_SPREAD_COOLDOWN_MS = 15 * 60_000;
+const DIRECTIONAL_SL_COOLDOWN_MS = 20 * 60_000;
 const IMPULSE_TRIGGER_PCT = 0.08;
 const PER_ASSET_COOLDOWN_MS = 3_500;
 
@@ -323,7 +336,11 @@ export class AutonomousRuntimeDaemon {
   private readonly lastEvaluatedSpot = new Map<string, number>();
 
   // Atomic Portfolio Risk Coordinator reservations (prevents same-millisecond race conditions)
-  private readonly pendingReservations = new Map<string, OrchestratorAssetGroup>();
+  private readonly pendingReservations = new Map<
+    string,
+    { group: OrchestratorAssetGroup; direction: 'BUY_CALL' | 'BUY_PUT' }
+  >();
+  private readonly vixHistory: Array<{ tsMs: number; vix: number }> = [];
 
   private readonly events: AutonomousDecisionEvent[] = [];
   private readonly assetSignals = new Map<
@@ -350,7 +367,7 @@ export class AutonomousRuntimeDaemon {
   private lastScanIso: string | null = null;
   private lastRecorderIso: string | null = null;
   private lastMlTrainIso: string | null = null;
-  private lastMlTrainOutcome = 'AstraQ Champion v10 active · validated across 12 unseen OOS folds';
+  private lastMlTrainOutcome = 'AstraQ active model awaiting status hydration';
   private lastRecordedSlotKey: string | null = null;
   private lastAutoTrainIstDate: string | null = null;
   private latestAutoDiagnostics: HyperparameterDebugResult | null = null;
@@ -365,6 +382,7 @@ export class AutonomousRuntimeDaemon {
 
   private readonly livePriceHistory = new Map<string, number[]>();
   private readonly lastDecisionLoggedSlot = new Map<string, string>();
+  private readonly symbolCooldownUntilMs = new Map<string, number>();
   private readonly pendingCounterfactuals = new Map<
     string,
     {
@@ -380,6 +398,8 @@ export class AutonomousRuntimeDaemon {
     }
   >();
   private pgDaemonInitTriggered = false;
+  private postgresHydrated = false;
+  private pgHydrationInFlight = false;
 
   constructor(deps: AutonomousDaemonDeps) {
     this.deps = deps;
@@ -391,9 +411,10 @@ export class AutonomousRuntimeDaemon {
     const persisted = deps.initialPersistenceState;
     this.lastAutoTrainIstDate = persisted?.lastAutoTrainIstDate ?? activeModel.guardrail.lastRunIstDate ?? null;
     this.lastMlTrainIso = persisted?.lastMlTrainIso ?? null;
+    this.postgresHydrated = !deps.onEnsurePostgresReady;
     this.lastMlTrainOutcome =
       persisted?.lastMlTrainOutcome ??
-      `AstraQ Champion v${activeModel.version} active · validated across 12 unseen OOS folds`;
+      `AstraQ Champion v${activeModel.version} active`;
     this.latestGeminiReflection = persisted?.latestGeminiReflection ?? null;
     this.intelligence = new LiveMarketIntelligenceService({
       specs: ALL_ORCHESTRATED_SPECS,
@@ -504,8 +525,12 @@ export class AutonomousRuntimeDaemon {
       );
     }
 
-    // Automatically re-attach any OPEN positions from today's persisted execution ledger
-    this.recoverOpenManagedPositionsFromLedger();
+    // Only attach local OPEN position watchers immediately when no PostgreSQL hydration is pending;
+    // when PostgreSQL is configured, watchers attach exclusively via markPostgresHydrated() AFTER
+    // cloud ledger reconciliation so a waking container never re-closes an already-settled order.
+    if (this.postgresHydrated) {
+      this.recoverOpenManagedPositionsFromLedger();
+    }
 
     this.pushEvent(
       'SAFETY',
@@ -624,6 +649,29 @@ export class AutonomousRuntimeDaemon {
   }
 
   /**
+   * Unlocks order entry once initial PostgreSQL ledger/model hydration finishes.
+   */
+  markPostgresHydrated(): void {
+    this.postgresHydrated = true;
+    this.recoverOpenManagedPositionsFromLedger();
+  }
+
+  /**
+   * Returns true once PostgreSQL hydration is complete (or no DB hook is configured).
+   */
+  isPostgresHydrated(): boolean {
+    return this.postgresHydrated;
+  }
+
+  /**
+   * Public hook called immediately after cloud/PostgreSQL ledger merge so any OPEN
+   * positions from today are registered in O(1) exit watchers and block duplicate entries.
+   */
+  reconcileOpenPositionsFromLedger(): void {
+    this.recoverOpenManagedPositionsFromLedger();
+  }
+
+  /**
    * Automatically restores live O(1) option-tick exit watchers for any OPEN positions
    * retained from today's persisted execution ledger after a restart/deployment.
    */
@@ -632,6 +680,22 @@ export class AutonomousRuntimeDaemon {
     const openAudits = this.deps.executionEngine
       .getAuditRecords()
       .filter((a) => a.status === 'OPEN' && a.dateIst === todayIst && a.fillPrice > 0);
+    const openAuditIds = new Set(openAudits.map((a) => a.auditId));
+
+    // Prune any stale in-memory watcher that is already settled in PostgreSQL / ledger
+    for (const [auditId, pos] of Array.from(this.managedPositions.entries())) {
+      if (!openAuditIds.has(auditId)) {
+        this.managedPositions.delete(auditId);
+        const bucket = this.positionsByOptionKey.get(pos.instrumentKey);
+        if (bucket) {
+          bucket.delete(auditId);
+          if (bucket.size === 0) {
+            this.positionsByOptionKey.delete(pos.instrumentKey);
+          }
+        }
+      }
+    }
+
     if (openAudits.length === 0) return;
 
     for (const a of openAudits) {
@@ -651,8 +715,10 @@ export class AutonomousRuntimeDaemon {
         auditId: a.auditId,
         symbol: a.symbol,
         group: resolveAssetGroup(a.symbol),
+        direction: a.direction === 'BUY_PUT' ? 'BUY_PUT' : 'BUY_CALL',
         contract: `${a.symbol} ${a.strike} ${a.optionType}`,
         instrumentKey: a.instrumentKey,
+        quantity: Math.max(1, a.quantity || 1),
         entryPrice: fill,
         stopLossPrice: persistedSl,
         targetPrice: persistedTarget,
@@ -730,8 +796,9 @@ export class AutonomousRuntimeDaemon {
   private refreshAutoDiagnostics(): void {
     const model = this.deps.getActiveModel();
     const wf = this.deps.getLatestWalkForward();
+    const realCorpus = buildRealCorpusFromLiveSamples(this.liveMicroSamples);
     this.latestAutoDiagnostics = runHyperparameterDebugExperiment({
-      corpus: this.deps.corpusV2,
+      corpus: realCorpus,
       config: {
         numTrees: model.specialistA.numTrees,
         maxDepth: model.specialistA.maxDepth,
@@ -749,7 +816,7 @@ export class AutonomousRuntimeDaemon {
       },
     });
     computeFeatureCorrelationMatrix({
-      corpus: this.deps.corpusV2,
+      corpus: realCorpus,
       specialistA: model.specialistA,
       group: 'top12',
     });
@@ -781,17 +848,82 @@ export class AutonomousRuntimeDaemon {
   }
 
   /**
+   * Computes real intraday VIX % change over the last ~30 minutes from live ticks.
+   */
+  private getIntradayVixChangePct(currentVix: number): number {
+    const nowMs = Date.now();
+    this.vixHistory.push({ tsMs: nowMs, vix: currentVix });
+    const cutoff = nowMs - 35 * 60_000;
+    while (this.vixHistory.length > 1 && this.vixHistory[0].tsMs < cutoff) {
+      this.vixHistory.shift();
+    }
+    if (this.vixHistory.length < 2) return 0;
+    const base = this.vixHistory[0].vix;
+    if (base <= 0) return 0;
+    return round2(((currentVix - base) / base) * 100);
+  }
+
+  /**
+   * Derives real intraday wave leg number from 5m OHLC structure (never hardcoded to 1).
+   * Returns 3 (triggers EXHAUSTION_REVERSAL anti-chase block) when price is extended
+   * > 2.2x ATR from VWAP or > 1.8x ATR from EMA9 after consecutive same-direction candles.
+   */
+  private computeIntradayWaveLegNumber(
+    bars5m: ReadonlyArray<{ open: number; high: number; low: number; close: number }>,
+    direction: 'BUY_CALL' | 'BUY_PUT',
+    spot: number,
+    realTech: { vwap: number; ema9: number; atr14: number; rsi14: number }
+  ): number {
+    const dirSign = direction === 'BUY_CALL' ? 1 : -1;
+    const atr = Math.max(1, realTech.atr14);
+    const vwapStretchAtr = ((spot - realTech.vwap) * dirSign) / atr;
+    const emaStretchAtr = ((spot - realTech.ema9) * dirSign) / atr;
+
+    const recent = bars5m.slice(-6);
+    let consecutiveDirBars = 0;
+    for (let i = recent.length - 1; i >= 0; i -= 1) {
+      const b = recent[i];
+      const movedWithTrend = dirSign > 0 ? b.close > b.open : b.close < b.open;
+      if (movedWithTrend) consecutiveDirBars += 1;
+      else break;
+    }
+
+    const rsiExhausted =
+      (direction === 'BUY_CALL' && realTech.rsi14 >= 74) ||
+      (direction === 'BUY_PUT' && realTech.rsi14 <= 26);
+
+    if (
+      vwapStretchAtr >= 2.2 ||
+      (emaStretchAtr >= 1.8 && consecutiveDirBars >= 3) ||
+      (rsiExhausted && consecutiveDirBars >= 3 && vwapStretchAtr >= 1.5)
+    ) {
+      return 3; // Triggers EXHAUSTION_REVERSAL anti-chase guard
+    }
+    if (vwapStretchAtr >= 1.2 || consecutiveDirBars >= 2) {
+      return 2;
+    }
+    return 1;
+  }
+
+  /**
    * Atomic Portfolio Risk Coordinator (synchronous microsecond slot reservation).
-   * Prevents race conditions when multiple Asset Analyst Workers approve in the exact same ms.
-   * Allows ALL 4 channels simultaneously (NIFTY + BANKNIFTY + SENSEX + up to 3 Top 10 stocks).
+   * Enforces max 3 concurrent legs, max 2 same-direction positions across all assets,
+   * max 1 index in the same direction (no NIFTY+BANKNIFTY+SENSEX triple-stack),
+   * and 20-minute directional cooldown after 2 consecutive same-direction SLs.
    */
   private tryReserveParallelSlot(
     spec: MultiAssetSpec,
-    group: OrchestratorAssetGroup
+    group: OrchestratorAssetGroup,
+    direction: 'BUY_CALL' | 'BUY_PUT'
   ): { ok: boolean; reason?: string } {
     const sym = spec.symbol.toUpperCase();
     const ks = this.deps.executionEngine.getKillSwitchState();
     const wsStatus = this.deps.wsFeed.getStatus();
+
+    // Critical boot safety gate: NEVER open a new trade before PostgreSQL ledger hydration finishes
+    if (!this.postgresHydrated) {
+      return { ok: false, reason: 'Awaiting initial PostgreSQL ledger hydration' };
+    }
 
     if (ks.paused || ks.feedStaleBlocked || !wsStatus.liveDataActive) {
       return { ok: false, reason: 'Risk kill-switch or watchdog active' };
@@ -802,9 +934,12 @@ export class AutonomousRuntimeDaemon {
       return { ok: false, reason: `Max concurrent slots (${MAX_CONCURRENT_POSITIONS}) occupied` };
     }
 
-    // Prevent duplicate position on same underlying symbol
+    // Prevent duplicate position on same underlying symbol (check memory, in-flight, AND ledger)
     if (this.pendingReservations.has(sym)) {
       return { ok: false, reason: `${sym} execution already in flight` };
+    }
+    if (this.deps.executionEngine.hasOpenPositionForSymbol(sym)) {
+      return { ok: false, reason: `${sym} already has an open leg in ledger` };
     }
     for (const pos of this.managedPositions.values()) {
       if (pos.symbol.toUpperCase() === sym) {
@@ -812,22 +947,84 @@ export class AutonomousRuntimeDaemon {
       }
     }
 
-    // Channel concurrency rules: 1 leg per index channel, up to 3 uncorrelated legs in TOP10 stocks
+    // Enforce per-symbol re-entry / wide-spread cooldown (prevents rapid whipsaw & abort spam)
+    const nowMs = Date.now();
+    const memCooldownUntil = this.symbolCooldownUntilMs.get(sym) ?? 0;
+    if (nowMs < memCooldownUntil) {
+      const minsLeft = Math.ceil((memCooldownUntil - nowMs) / 60_000);
+      return { ok: false, reason: `${sym} in re-entry cooldown (${minsLeft}m left)` };
+    }
+    const lastClosed = this.deps.executionEngine.getLastClosedExitForSymbol(sym);
+    if (lastClosed && lastClosed.exitTimestamp) {
+      const exitMs = Date.parse(lastClosed.exitTimestamp);
+      const cooldownMs =
+        lastClosed.status === 'SL_HIT' || lastClosed.netPnlInr < 0
+          ? 20 * 60_000
+          : 8 * 60_000;
+      if (Number.isFinite(exitMs) && nowMs - exitMs < cooldownMs) {
+        const until = exitMs + cooldownMs;
+        this.symbolCooldownUntilMs.set(sym, until);
+        const minsLeft = Math.ceil((until - nowMs) / 60_000);
+        return { ok: false, reason: `${sym} post-exit cooldown (${minsLeft}m left)` };
+      }
+    }
+
+    // Enforce 20-minute directional cooldown after 2 consecutive SLs in the same direction (CE/PE)
+    const dirSlStreak = this.deps.executionEngine.getConsecutiveDirectionalSlCount(direction);
+    if (dirSlStreak >= 2) {
+      const lastDirSlMs = this.deps.executionEngine.getLastSlTimestampMs(direction);
+      if (lastDirSlMs && nowMs - lastDirSlMs < DIRECTIONAL_SL_COOLDOWN_MS) {
+        const minsLeft = Math.ceil((lastDirSlMs + DIRECTIONAL_SL_COOLDOWN_MS - nowMs) / 60_000);
+        return {
+          ok: false,
+          reason: `${direction} directional cooldown after ${dirSlStreak} consecutive SLs (${minsLeft}m left)`,
+        };
+      }
+    }
+
+    // Channel + Correlation Caps:
+    // - Max 1 leg per index symbol channel
+    // - Max 1 index leg in the same direction (prevents NIFTY+BANKNIFTY+SENSEX triple-stack)
+    // - Max 2 legs total in the same direction across ALL assets
     let groupCount = 0;
+    let sameDirTotal = 0;
+    let sameDirIndexCount = 0;
+    const isIndexGroup = group !== 'TOP10';
+
     for (const pos of this.managedPositions.values()) {
       if (pos.group === group) groupCount += 1;
+      if (pos.direction === direction) {
+        sameDirTotal += 1;
+        if (pos.group !== 'TOP10') sameDirIndexCount += 1;
+      }
     }
-    for (const g of this.pendingReservations.values()) {
-      if (g === group) groupCount += 1;
+    for (const res of this.pendingReservations.values()) {
+      if (res.group === group) groupCount += 1;
+      if (res.direction === direction) {
+        sameDirTotal += 1;
+        if (res.group !== 'TOP10') sameDirIndexCount += 1;
+      }
     }
 
     const groupCap = group === 'TOP10' ? MAX_TOP10_CONCURRENT_POSITIONS : 1;
     if (groupCount >= groupCap) {
       return { ok: false, reason: `${group} channel cap (${groupCap}) reached` };
     }
+    if (isIndexGroup && sameDirIndexCount >= MAX_SAME_DIRECTION_INDICES) {
+      return {
+        ok: false,
+        reason: `Correlation guard: already holding an index ${direction === 'BUY_PUT' ? 'PE' : 'CE'} leg`,
+      };
+    }
+    if (sameDirTotal >= MAX_SAME_DIRECTION_POSITIONS) {
+      return {
+        ok: false,
+        reason: `Directional cap (${MAX_SAME_DIRECTION_POSITIONS} ${direction === 'BUY_PUT' ? 'PE' : 'CE'} legs) reached`,
+      };
+    }
 
     // Atomic reservation succeeds
-    this.pendingReservations.set(sym, group);
+    this.pendingReservations.set(sym, { group, direction });
     return { ok: true };
   }
 
@@ -843,6 +1040,13 @@ export class AutonomousRuntimeDaemon {
 
   private unregisterManagedPosition(pos: ManagedOpenPosition): void {
     this.managedPositions.delete(pos.auditId);
+    const sym = pos.symbol.toUpperCase();
+    const closedAudit = this.deps.executionEngine
+      .getAuditRecords()
+      .find((a) => a.auditId === pos.auditId);
+    const isLossOrSl =
+      closedAudit?.status === 'SL_HIT' || (closedAudit?.netPnlInr ?? 0) < 0;
+    this.symbolCooldownUntilMs.set(sym, Date.now() + (isLossOrSl ? 15 * 60_000 : 5 * 60_000));
     const keySet = this.positionsByOptionKey.get(pos.instrumentKey);
     if (keySet) {
       keySet.delete(pos.auditId);
@@ -904,38 +1108,47 @@ export class AutonomousRuntimeDaemon {
       const realTech = computeReal5mIndicators(bars5m, baseSpot);
       const dayChangePct = typeof liveTick.changePct === 'number' ? liveTick.changePct : 0;
 
-      // Determine directional bias from real 5m trend structure when available (falls back to intraday change)
-      const direction: 'BUY_CALL' | 'BUY_PUT' = realTech
-        ? realTech.diPlus >= realTech.diMinus && baseSpot >= realTech.ema9
+      // Require hydrated real Upstox 5m candles before scoring, logging to PostgreSQL, or trading
+      // (eliminates brief post-restart heuristic spikes before real OHLC bars finish hydrating).
+      if (!realTech) {
+        this.assetSignals.set(spec.symbol, {
+          spot: baseSpot,
+          mlScorePct: 0,
+          bias: 'NEUTRAL',
+          approved: false,
+          isRealCandles: false,
+        });
+        return;
+      }
+
+      const absMovePct = Math.abs(dayChangePct);
+      const adx14 = realTech.adx14;
+      const adxSlope = realTech.adxSlope;
+      const diPlus = realTech.diPlus;
+      const diMinus = realTech.diMinus;
+      const rsi14 = realTech.rsi14;
+      const macdHist = realTech.macdHist;
+      const atr14 = realTech.atr14;
+      const bbPercentB = realTech.bbPercentB;
+      const ema9 = realTech.ema9;
+      const vwap = realTech.vwap;
+      const futuresRvol = realTech.rvol;
+
+      // Determine directional bias symmetrically from real 5m trend structure + VWAP reclaim
+      const vwapReclaimUp = baseSpot >= vwap && baseSpot >= ema9 && rsi14 >= 52 && macdHist >= 0;
+      const vwapRejectDown = baseSpot <= vwap && baseSpot <= ema9 && rsi14 <= 48 && macdHist <= 0;
+      const direction: 'BUY_CALL' | 'BUY_PUT' =
+        vwapReclaimUp
           ? 'BUY_CALL'
-          : realTech.diMinus > realTech.diPlus && baseSpot < realTech.ema9
+          : vwapRejectDown
+          ? 'BUY_PUT'
+          : diPlus >= diMinus && baseSpot >= ema9
+          ? 'BUY_CALL'
+          : diMinus > diPlus && baseSpot < ema9
           ? 'BUY_PUT'
           : dayChangePct >= 0
           ? 'BUY_CALL'
-          : 'BUY_PUT'
-        : dayChangePct >= 0
-        ? 'BUY_CALL'
-        : 'BUY_PUT';
-
-      const absMovePct = Math.abs(dayChangePct);
-      const signedDir = direction === 'BUY_CALL' ? 1 : -1;
-      const histMean = hist.reduce((s, p) => s + p, 0) / Math.max(1, hist.length);
-
-      const adx14 = realTech ? realTech.adx14 : round2(Math.min(48, Math.max(12, 16 + absMovePct * 14)));
-      const adxSlope = realTech ? realTech.adxSlope : round2(Math.min(3.5, absMovePct * 1.5));
-      const diPlus = realTech ? realTech.diPlus : direction === 'BUY_CALL' ? round2(20 + absMovePct * 8) : 14;
-      const diMinus = realTech ? realTech.diMinus : direction === 'BUY_CALL' ? 14 : round2(20 + absMovePct * 8);
-      const rsi14 = realTech ? realTech.rsi14 : round2(Math.min(82, Math.max(18, 50 + dayChangePct * 12)));
-      const macdHist = realTech ? realTech.macdHist : round2(signedDir * absMovePct * 8);
-      const atr14 = realTech ? realTech.atr14 : round2(Math.max(1, baseSpot * Math.max(0.001, absMovePct / 200)));
-      const bbPercentB = realTech
-        ? realTech.bbPercentB
-        : round2(Math.min(0.95, Math.max(0.05, 0.5 + dayChangePct * 0.18)));
-      const ema9 = realTech ? realTech.ema9 : round2(histMean);
-      const vwap = realTech
-        ? realTech.vwap
-        : round2(liveTick.prevClose && liveTick.prevClose > 0 ? (liveTick.prevClose + baseSpot) / 2 : histMean);
-      const futuresRvol = realTech ? realTech.rvol : round2(Math.min(2.5, Math.max(0.7, 1.0 + absMovePct * 0.45)));
+          : 'BUY_PUT';
 
       // 2. Fetch REAL Upstox NSE_FO / BSE_FO live option contract quote & chain microstructure
       const optionType: 'CE' | 'PE' = direction === 'BUY_CALL' ? 'CE' : 'PE';
@@ -964,7 +1177,16 @@ export class AutonomousRuntimeDaemon {
       if ((direction === 'BUY_CALL' && baseSpot >= vwap) || (direction === 'BUY_PUT' && baseSpot <= vwap)) {
         gatesPassed += 1;
       }
-      if ((direction === 'BUY_CALL' && rsi14 >= 52 && rsi14 <= 76) || (direction === 'BUY_PUT' && rsi14 <= 48 && rsi14 >= 24)) {
+      // In confirmed strong trends (ADX >= 28 + directional DI + EMA9 alignment), sustained momentum
+      // naturally pushes 5m RSI beyond 24/76; widen exhaustion cap to 14/86 in strong trends while
+      // keeping strict 24–76 bands in moderate or choppy regimes.
+      const strongTrendUp = adx14 >= 28 && diPlus > diMinus && baseSpot >= ema9;
+      const strongTrendDown = adx14 >= 28 && diMinus > diPlus && baseSpot <= ema9;
+      const rsiCallPass =
+        direction === 'BUY_CALL' && rsi14 >= 52 && rsi14 <= (strongTrendUp ? 86 : 76);
+      const rsiPutPass =
+        direction === 'BUY_PUT' && rsi14 <= 48 && rsi14 >= (strongTrendDown ? 14 : 24);
+      if (rsiCallPass || rsiPutPass) {
         gatesPassed += 1;
       }
       if ((direction === 'BUY_CALL' && macdHist > 0) || (direction === 'BUY_PUT' && macdHist < 0)) {
@@ -973,6 +1195,12 @@ export class AutonomousRuntimeDaemon {
       if (futuresRvol >= 1.05 || absMovePct >= 0.3) gatesPassed += 1;
 
       const resolvedDte = liveOptionQuote?.contract.dte ?? (spec.expiryCycle === 'WEEKLY' ? 2 : 9);
+      const waveLegNumber = this.computeIntradayWaveLegNumber(bars5m, direction, baseSpot, realTech);
+      const lastSlMs = this.deps.executionEngine.getLastSlTimestampMs(direction, istDate);
+      const minsSinceLastSl = lastSlMs ? Math.max(0, Math.round((now.getTime() - lastSlMs) / 60_000)) : 180;
+      const vixChangePct = this.getIntradayVixChangePct(effectiveVix);
+      const effectiveRegime: MarketRegimeTag =
+        waveLegNumber >= 3 ? 'EXHAUSTION_REVERSAL' : regime;
 
       const x35 = extractFeatureVector35({
         direction,
@@ -997,13 +1225,13 @@ export class AutonomousRuntimeDaemon {
         futuresVwapDistPts: round2(baseSpot - vwap),
         orderbookRatio: liveOptionQuote?.orderbookRatio ?? 1.0,
         bidAskSpreadPct: liveOptionQuote?.spreadPct ?? (liveTick.spreadPct > 0 ? liveTick.spreadPct : 0.35),
-        waveLegNumber: 1,
-        minsSinceLastSl: 145,
+        waveLegNumber,
+        minsSinceLastSl,
         minutesOfDayIst: Math.min(930, Math.max(555, minsOfDay)),
         indiaVix: effectiveVix,
         gatesPassed,
         dte: resolvedDte,
-        vix5dChangePct: 0,
+        vix5dChangePct: vixChangePct,
         dayOpenPrice: realTech?.dayOpen,
         prevDayHigh: realTech?.prevDayHigh,
         prevDayLow: realTech?.prevDayLow,
@@ -1014,15 +1242,46 @@ export class AutonomousRuntimeDaemon {
 
       const model = this.deps.getActiveModel();
       const pred = predictTwoSpecialistBrainV2(model, x35, Boolean(liveOptionQuote));
-      const playbook = evaluateRegimePlaybook({
-        regime,
+      const basePlaybook = evaluateRegimePlaybook({
+        regime: effectiveRegime,
         gatesPassed,
         calibratedProbPct: pred.calibratedProbPct,
         indiaVix: effectiveVix,
         futuresRvol,
         adx14,
-        waveLegNumber: 1,
+        waveLegNumber,
       });
+
+      // Additional institutional guards (Phase 2):
+      // 1) Sharp IV crush filter: don't buy naked options when India VIX drops >= 2.5% in 30m unless 5/5 gates & strong RVOL
+      const ivCrushBlocked =
+        basePlaybook.approved &&
+        vixChangePct <= -2.5 &&
+        (gatesPassed < 5 || futuresRvol < 1.25);
+      // 2) Mid-morning reversal zone (10:30–11:30 IST): demand full 5/5 confluence before entering
+      const midMorningReversalBlocked =
+        basePlaybook.approved &&
+        minsOfDay >= 630 &&
+        minsOfDay <= 690 &&
+        gatesPassed < 5;
+
+      const playbook = ivCrushBlocked
+        ? {
+            ...basePlaybook,
+            approved: false,
+            strategyMode: 'STAND_DOWN' as const,
+            effectiveSizeMultiplier: 0,
+            reason: `IV-Crush Guard: India VIX fell ${vixChangePct.toFixed(2)}% in ~30m without 5/5 RVOL>=1.25 breakout confirmation.`,
+          }
+        : midMorningReversalBlocked
+        ? {
+            ...basePlaybook,
+            approved: false,
+            strategyMode: 'STAND_DOWN' as const,
+            effectiveSizeMultiplier: 0,
+            reason: `Mid-Morning Reversal Guard (10:30–11:30 IST): requires 5/5 gate confluence (got ${gatesPassed}/5).`,
+          }
+        : basePlaybook;
 
       const group = resolveAssetGroup(spec.symbol);
       this.assetSignals.set(spec.symbol, {
@@ -1068,6 +1327,65 @@ export class AutonomousRuntimeDaemon {
           optionLtp: liveOptionQuote?.ltp ?? null,
           featureVectorJson: x35,
         });
+
+        // Shadow-log-only Gemini Decision 2 audit on playbook-approved setups (strictly non-blocking;
+        // never alters entry approval, sizing, stop-loss, or execution timing).
+        if (playbook.approved) {
+          const shadowPayload: Record<string, unknown> = {
+            symbol: spec.symbol,
+            assetGroup: group,
+            direction,
+            optionType,
+            spotPrice: round2(baseSpot),
+            istDate,
+            istTime: getIstTimeHHMMSS(now),
+            minutesOfDayIst: minsOfDay,
+            marketRegime: effectiveRegime,
+            gatesPassed,
+            calibratedProbPct: pred.calibratedProbPct,
+            specialistAProb: pred.specialistAProb,
+            specialistBProb: pred.specialistBProb,
+            blendWeightB: pred.blendWeightB,
+            waveLegNumber,
+            minsSinceLastSl,
+            indiaVix: round2(effectiveVix),
+            vixChangePct: round2(vixChangePct),
+            adx14: round2(adx14),
+            rsi14: round2(rsi14),
+            macdHist: round2(macdHist),
+            futuresRvol: round2(futuresRvol),
+            vwapDistPts: round2(baseSpot - vwap),
+            bidAskSpreadPct: round2(
+              liveOptionQuote?.spreadPct ?? (liveTick.spreadPct > 0 ? liveTick.spreadPct : 0)
+            ),
+            orderbookRatio: round2(liveOptionQuote?.orderbookRatio ?? 1),
+            dte: resolvedDte,
+            topContributors: pred.topContributors,
+          };
+          void runServerGeminiDecisionCheck(shadowPayload, {
+            symbol: spec.symbol,
+            istDate,
+          })
+            .then((gem) => {
+              if (gem.ok) {
+                const suffix = `[GD2_SHADOW approve=${gem.approveProbPct ?? 'NA'}% conf=${gem.approveConfidence ?? 'NA'} risk=${gem.riskTag ?? 'NA'} quality=${gem.qualityScore ?? 'NA'}/4(${gem.qualityLabel ?? 'NA'}) ${gem.latencyMs}ms]`;
+                this.pushEvent(
+                  'SCAN',
+                  `GD2 Shadow Audit · ${spec.symbol} ${optionType}`,
+                  `Approve ${gem.approveProbPct ?? '—'}% · Risk ${gem.riskTag ?? '—'} · Quality ${gem.qualityScore ?? '—'}/4 (log-only, zero execution impact).`
+                );
+                return this.deps.onAiDecisionShadowAudit?.({ decisionId, rationaleSuffix: suffix });
+              }
+              if (gem.skippedReason && gem.skippedReason !== 'SYMBOL_COOLDOWN') {
+                const suffix = `[GD2_SHADOW skipped=${gem.skippedReason}${gem.error ? ` err=${gem.error.slice(0, 80)}` : ''}]`;
+                return this.deps.onAiDecisionShadowAudit?.({ decisionId, rationaleSuffix: suffix });
+              }
+              return undefined;
+            })
+            .catch(() => {
+              // Strictly swallow shadow-audit errors so live trading is never impacted.
+            });
+        }
       }
 
       if (!playbook.approved) {
@@ -1116,13 +1434,14 @@ export class AutonomousRuntimeDaemon {
         return;
       }
 
-      // Guard wide spreads before reserving slot
-      if (liveOptionQuote.spreadPct > Math.max(1.5, spec.maxSpreadPct * 2)) {
+      // Guard wide spreads BEFORE reserving slot & apply 15-min cooldown (eliminates 10s retry spam)
+      if (liveOptionQuote.spreadPct > Math.max(1.4, spec.maxSpreadPct * 1.8)) {
+        this.symbolCooldownUntilMs.set(sym, Math.max(this.symbolCooldownUntilMs.get(sym) ?? 0, Date.now() + WIDE_SPREAD_COOLDOWN_MS));
         return;
       }
 
       // 4. Atomic Portfolio Risk Coordinator Reservation
-      const reservation = this.tryReserveParallelSlot(spec, group);
+      const reservation = this.tryReserveParallelSlot(spec, group, direction);
       if (!reservation.ok) return;
 
       try {
@@ -1176,8 +1495,10 @@ export class AutonomousRuntimeDaemon {
             auditId: orderRes.audit.auditId,
             symbol: spec.symbol,
             group,
+            direction,
             contract: displayContract,
             instrumentKey: contract.instrumentKey,
+            quantity: Math.max(1, orderRes.audit.quantity || contract.lotSize),
             entryPrice: fill,
             stopLossPrice: persistedSl,
             targetPrice: persistedTarget,
@@ -1189,6 +1510,7 @@ export class AutonomousRuntimeDaemon {
 
           // Register in O(1) watcher index & subscribe REAL option contract to live tick stream!
           this.registerManagedPosition(pos);
+          this.symbolCooldownUntilMs.set(sym, Date.now() + 10 * 60_000);
           this.deps.wsFeed.subscribeOptionContract(contract.instrumentKey, {
             ltp: fill,
             bid,
@@ -1200,6 +1522,11 @@ export class AutonomousRuntimeDaemon {
             'EXECUTION',
             `Parallel Entry · ${displayContract} (${isShadow ? 'LIVE SHADOW · Paper' : orderRes.audit.mode})`,
             `Trigger: ${trigger} · ML ${pred.calibratedProbPct.toFixed(1)}% · ${orderRes.audit.lots}L (${contract.lotSize}/lot) @ ₹${fill} · Subscribed live ${contract.instrumentKey}`
+          );
+        } else if (orderRes.audit.status === 'ABORTED_WIDE_SPREAD') {
+          this.symbolCooldownUntilMs.set(
+            sym,
+            Math.max(this.symbolCooldownUntilMs.get(sym) ?? 0, Date.now() + WIDE_SPREAD_COOLDOWN_MS)
           );
         }
       } finally {
@@ -1217,10 +1544,17 @@ export class AutonomousRuntimeDaemon {
    */
   private async runParallelHeartbeatSweep(): Promise<void> {
     if (!this.running) return;
-    // Trigger lazy 24x7 PostgreSQL hydration on the first daemon cycle (even with zero browsers open)
-    if (!this.pgDaemonInitTriggered && this.deps.onEnsurePostgresReady) {
+    // Ensure 24x7 PostgreSQL hydration completes BEFORE any worker opens trades (even with zero browsers open)
+    if (!this.postgresHydrated && this.deps.onEnsurePostgresReady && !this.pgHydrationInFlight) {
       this.pgDaemonInitTriggered = true;
-      void this.deps.onEnsurePostgresReady();
+      this.pgHydrationInFlight = true;
+      try {
+        await this.deps.onEnsurePostgresReady();
+      } catch {
+        // Retry automatically on next 10s heartbeat sweep if Postgres proxy is waking up
+      } finally {
+        this.pgHydrationInFlight = false;
+      }
     }
 
     const now = new Date();
@@ -1279,6 +1613,12 @@ export class AutonomousRuntimeDaemon {
       const liveContract = niftySpec
         ? this.intelligence.resolveRealOptionContract(niftySpec, niftySpot, 'CE')
         : null;
+      const accessToken = this.deps.getAccessToken?.() ?? null;
+      const liveChainRes = accessToken
+        ? await fetchUpstoxLiveOptionChain(accessToken, 'WEEKLY').catch(() => null)
+        : null;
+      const liveStrikes = liveChainRes && liveChainRes.ok ? liveChainRes.strikes : [];
+      const niftyTech = computeReal5mIndicators(niftyBars, niftySpot);
       const snap = buildCompactOptionChainSnapshot({
         dateIst: istDate,
         timeIst: barTimeIst,
@@ -1287,11 +1627,12 @@ export class AutonomousRuntimeDaemon {
         spotLow: Math.min(niftySpot, latestBar?.low ?? niftySpot),
         spotClose: niftySpot,
         indiaVix: vix,
-        dte: liveContract?.dte ?? 2.0,
+        dte: liveContract?.dte ?? 0,
         futuresBasis: round2(fut - niftySpot),
-        futuresVwap: fut,
-        futuresRvol: 1.0,
+        futuresVwap: niftyTech?.vwap ?? fut,
+        futuresRvol: niftyTech?.rvol ?? 1.0,
         breadthPct: this.computeLiveBreadthPct(),
+        liveStrikes,
       });
       this.deps.marketRecorder.recordBar(snap);
       this.lastRecorderIso = now.toISOString();
@@ -1314,10 +1655,21 @@ export class AutonomousRuntimeDaemon {
       );
     }
 
-    // 3. Fire ALL 13 Asset Analyst Workers CONCURRENTLY in true parallel!
-    await Promise.allSettled(
-      ALL_ORCHESTRATED_SPECS.map((spec) => this.runAssetAnalystWorker(spec, 'HEARTBEAT'))
-    );
+    // 3. Fire all 13 Asset Analyst Workers in 3 staggered parallel waves (5 + 4 + 4) to prevent
+    //    simultaneous Upstox REST option-quote 429 rate-limit bursts while finishing in <1 second.
+    const waves = [
+      ALL_ORCHESTRATED_SPECS.slice(0, 5),
+      ALL_ORCHESTRATED_SPECS.slice(5, 9),
+      ALL_ORCHESTRATED_SPECS.slice(9),
+    ];
+    for (let i = 0; i < waves.length; i += 1) {
+      await Promise.allSettled(
+        waves[i].map((spec) => this.runAssetAnalystWorker(spec, 'HEARTBEAT'))
+      );
+      if (i < waves.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 180));
+      }
+    }
   }
 
   /**
@@ -1326,6 +1678,7 @@ export class AutonomousRuntimeDaemon {
    * running independently in parallel with per-position exit locks.
    */
   private async handleOptionTickWatchers(tick: TickBookEntry): Promise<void> {
+    if (!this.postgresHydrated) return;
     const auditIds = this.positionsByOptionKey.get(tick.instrumentKey);
     if (!auditIds || auditIds.size === 0) return;
 
@@ -1342,16 +1695,20 @@ export class AutonomousRuntimeDaemon {
 
         if (!pos.breakevenTriggered && gainPct >= 14) {
           pos.breakevenTriggered = true;
-          pos.stopLossPrice = round2(pos.entryPrice + 0.5);
+          // Cost-aware breakeven buffer: covers round-trip brokerage/STT/GST (~₹125/leg) + live spread cushion
+          const perShareCharges = Math.max(0.15, 130 / Math.max(1, pos.quantity));
+          const liveSpread = Math.max(0, (tick.ask || ltp) - (tick.bid || ltp));
+          const bufferPts = round2(Math.max(0.25, perShareCharges + liveSpread * 1.2));
+          pos.stopLossPrice = round2(pos.entryPrice + bufferPts);
           await this.deps.executionEngine.modifyBrokerStopLoss(pos.auditId, pos.stopLossPrice, {
             triggerSource: 'BREAKEVEN_TRAIL',
             optionLtp: ltp,
-            reason: `Live option reached +${gainPct.toFixed(1)}% (₹${ltp}); trailed SL to breakeven ₹${pos.stopLossPrice}.`,
+            reason: `Live option reached +${gainPct.toFixed(1)}% (₹${ltp}); trailed SL to cost-aware breakeven ₹${pos.stopLossPrice} (+₹${bufferPts} charges/spread buffer).`,
           });
           this.pushEvent(
             'EXIT',
             `Trailed SL to Breakeven · ${pos.contract}`,
-            `Live option reached +${gainPct.toFixed(1)}% (₹${ltp}); broker SL updated to ₹${pos.stopLossPrice}.`
+            `Live option reached +${gainPct.toFixed(1)}% (₹${ltp}); broker SL updated to ₹${pos.stopLossPrice} (covers charges & spread).`
           );
         }
 
@@ -1371,10 +1728,11 @@ export class AutonomousRuntimeDaemon {
         }
 
         if (ltp >= pos.targetPrice) {
-          await this.closeManagedPosition(pos, tick.bid || ltp, 'TARGET_HIT');
+          await this.closeManagedPosition(pos, tick.bid || ltp, 'TARGET_HIT', false);
         } else if (ltp <= pos.stopLossPrice) {
-          const status = pos.profitLockTriggered || pos.breakevenTriggered ? 'TRAIL_PROFIT' : 'SL_HIT';
-          await this.closeManagedPosition(pos, tick.bid || ltp, status);
+          const isTrailed = pos.profitLockTriggered || pos.breakevenTriggered;
+          const status = isTrailed ? 'TRAIL_PROFIT' : 'SL_HIT';
+          await this.closeManagedPosition(pos, tick.bid || ltp, status, !isTrailed);
         }
       })
     );
@@ -1441,7 +1799,8 @@ export class AutonomousRuntimeDaemon {
   private async closeManagedPosition(
     pos: ManagedOpenPosition,
     exitPrice: number,
-    exitStatus: 'TARGET_HIT' | 'SL_HIT' | 'TRAIL_PROFIT' | 'EOD_FLAT'
+    exitStatus: 'TARGET_HIT' | 'SL_HIT' | 'TRAIL_PROFIT' | 'EOD_FLAT',
+    isFullSl = exitStatus === 'SL_HIT'
   ): Promise<void> {
     if (this.closingAuditIds.has(pos.auditId)) return;
     this.closingAuditIds.add(pos.auditId);
@@ -1452,42 +1811,29 @@ export class AutonomousRuntimeDaemon {
         auditId: pos.auditId,
         exitPrice,
         exitStatus,
+        isFullSl,
       });
       if (!settled) return;
 
       this.pushEvent(
         'EXIT',
-        `Closed ${pos.contract} (${exitStatus.replace(/_/g, ' ')})`,
+        `Closed ${pos.contract} (${settled.status.replace(/_/g, ' ')})`,
         `Cancelled SL ${settled.slOrderId} · Exit ₹${settled.exitPrice} · Net ${
           settled.netPnlInr >= 0 ? '+' : '-'
         }₹${Math.abs(settled.netPnlInr).toFixed(0)}`
       );
 
+      // Persist genuine live-trade outcome sample, but DO NOT retrain Specialist B mid-session
+      // (intraday noise retraining distorted live probabilities; EOD walk-forward handles updates cleanly).
       this.liveMicroSamples.push({
         x35: pos.featureVector35,
         y: settled.netPnlInr >= 0 ? 1 : 0,
         kind: 'LIVE_TRADE',
       });
       this.deps.onLiveSamplesChanged?.([...this.liveMicroSamples]);
-      this.retrainSpecialistBIncremental();
     } finally {
       this.closingAuditIds.delete(pos.auditId);
     }
-  }
-
-  private retrainSpecialistBIncremental(): void {
-    const active = this.deps.getActiveModel();
-    const updatedB = trainSpecialistBMicrostructure(this.liveMicroSamples, active.version);
-    this.deps.setActiveModel({
-      ...active,
-      specialistB: updatedB,
-      updatedAt: new Date().toISOString(),
-    });
-    this.pushEvent(
-      'ML_TRAIN',
-      `AstraQ Self-Updated (${updatedB.totalMicrostructureSamples} live samples)`,
-      `Live microstructure weight calibrated to ${Math.round(updatedB.activeBlendWeight * 100)}%.`
-    );
   }
 
   private async checkAutonomousScheduleAndMlRetrain(): Promise<void> {
@@ -1529,17 +1875,24 @@ export class AutonomousRuntimeDaemon {
         return;
       }
 
+      // Use the genuine PostgreSQL forward-labeled corpus (real netPnlInr, direction, regime, premiums)
+      // instead of zero-P&L liveMicroSamples fallback so walk-forward evaluation is mathematically valid.
+      const pgCorpus = this.deps.getRealPgCorpus?.() ?? [];
+      const realCorpus =
+        pgCorpus.length >= 120
+          ? pgCorpus
+          : buildRealCorpusFromLiveSamples(this.liveMicroSamples, istDate);
       const nextVersion = this.deps.getNextModelVersion
         ? this.deps.getNextModelVersion(current.version)
         : current.version + 1;
       const challenger = trainTwoSpecialistBrainV2({
-        corpus: this.deps.corpusV2,
+        corpus: realCorpus,
         liveMicrostructureSamples: this.liveMicroSamples,
         version: nextVersion,
       });
 
       const wf = runRollingWalkForwardBenchmark({
-        corpus: this.deps.corpusV2,
+        corpus: realCorpus,
         approvalThresholdPct: 58,
         capitalInr: this.deps.executionEngine.getKillSwitchState().capitalInr,
       });
@@ -1548,6 +1901,9 @@ export class AutonomousRuntimeDaemon {
       const promoted = wf.promotionGate.passed && withinCap;
       this.lastAutoTrainIstDate = istDate;
       this.lastMlTrainIso = new Date().toISOString();
+
+      // Always persist the real counterfactual Shadow Veto scorecard at EOD
+      void this.deps.onRefreshShadowVetoSummary?.();
 
       if (promoted) {
         challenger.guardrail = {
@@ -1566,11 +1922,17 @@ export class AutonomousRuntimeDaemon {
         };
         this.deps.setActiveModel(challenger);
         this.deps.setLatestWalkForward(wf);
-        this.lastMlTrainOutcome = `AstraQ Auto-Promoted Champion v${challenger.version} on ${realCount} real samples (Net PF ${wf.aggregateGbdt.netProfitFactor.toFixed(
+        this.lastMlTrainOutcome = `AstraQ Auto-Promoted Champion v${challenger.version} on ${realCorpus.length} real corpus samples (Net PF ${wf.aggregateGbdt.netProfitFactor.toFixed(
           2
-        )}, AUC ${wf.aggregateGbdt.rocAuc.toFixed(3)})`;
+        )}, AUC ${wf.aggregateGbdt.rocAuc.toFixed(3)}, Brier ${wf.aggregateGbdt.brierScore.toFixed(4)})`;
       } else {
-        this.lastMlTrainOutcome = `AstraQ Auto-Rollback kept Champion v${current.version}`;
+        const failReason = !withinCap
+          ? `Model bytes ${challenger.specialistA.serializedBytes} > 61440 cap`
+          : wf.promotionGate.reasons.slice(0, 3).join(' · ') || 'OOS promotion gate not met';
+        this.deps.setLatestWalkForward(wf);
+        this.lastMlTrainOutcome = `AstraQ Auto-Rollback kept Champion v${current.version} (Net PF ${wf.aggregateGbdt.netProfitFactor.toFixed(
+          2
+        )}, AUC ${wf.aggregateGbdt.rocAuc.toFixed(3)}, Brier ${wf.aggregateGbdt.brierScore.toFixed(4)}): ${failReason}`;
       }
 
       this.refreshAutoDiagnostics();

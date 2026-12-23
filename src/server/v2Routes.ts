@@ -375,24 +375,7 @@ export function createV2Router(
     res.json(updated);
   });
 
-  router.post('/simulate/scenario', async (req, res) => {
-    try {
-      const body = req.body ?? {};
-      const scenario =
-        body.scenario === 'BEARISH_BREAKDOWN' || body.scenario === 'BANK_DIVERGENCE'
-          ? body.scenario
-          : 'BULLISH_CONSENSUS';
-      const result = await orchestrator.runSimulationCycle({
-        scenario,
-        underlyingIds: Array.isArray(body.underlyingIds) ? body.underlyingIds : undefined,
-        strategyId: typeof body.strategyId === 'string' ? body.strategyId : undefined,
-        seed: typeof body.seed === 'number' ? body.seed : undefined,
-      });
-      res.json(result);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Simulation failed' });
-    }
-  });
+  // Strictly NO synthetic scenario simulation routes (zero-simulated-data architecture)
 
   // Strictly NO bulk /tickets/approve-all endpoint (SEBI April 2026 Gate 2 HITL compliance -> 404 Not Found)
 

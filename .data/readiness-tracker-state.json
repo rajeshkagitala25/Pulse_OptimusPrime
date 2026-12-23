@@ -32,6 +32,36 @@
   },
   "dailyLogs": [
     {
+      "istDate": "2026-12-18",
+      "summary": "Today's market-close audit for 2026-12-18 brings AstraQ to 85.4% live production readiness, leaving 14.6% to complete. Live operations recorded 30 bars and closed the session at -349.48 INR PnL while remaining in paused market-closed telemetry mode.",
+      "emailSent": false,
+      "totalCount": 5,
+      "tasksSynced": false,
+      "completedCount": 0,
+      "emailSentAtIso": null,
+      "evaluatedAtIso": "2026-12-18T11:23:34.092Z",
+      "gmailMessageId": null,
+      "liveAuditsCount": 6,
+      "specialistBSamples": 4,
+      "overallCompletionPct": 85.4,
+      "qualifiedRecorderDays": 0
+    },
+    {
+      "istDate": "2026-12-17",
+      "summary": "Today's market close on 2026-12-17 brought overall readiness to 85.4%, leaving 14.6% remaining to achieve 100% live production status. We recorded 66 bars while keeping broker dispatch safely locked and Upstox token active.",
+      "emailSent": false,
+      "totalCount": 5,
+      "tasksSynced": false,
+      "completedCount": 0,
+      "emailSentAtIso": null,
+      "evaluatedAtIso": "2026-12-17T17:27:03.461Z",
+      "gmailMessageId": null,
+      "liveAuditsCount": 0,
+      "specialistBSamples": 4,
+      "overallCompletionPct": 85.4,
+      "qualifiedRecorderDays": 0
+    },
+    {
       "istDate": "2026-12-15",
       "evaluatedAtIso": "2026-12-15T12:04:27.067Z",
       "overallCompletionPct": 86,

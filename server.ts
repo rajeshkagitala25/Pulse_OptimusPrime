@@ -36,13 +36,20 @@ import { createV2Router } from './src/server/v2Routes.ts';
 import { CockpitWsServer, LivePulseWsServer } from './src/server/wsServer.ts';
 
 import { buildOptionChain, computeFnOTaxReport, NIFTY_LOT_SIZE } from './src/lib/quant.ts';
-import { getOrBuildHistoricalCorpusV2, extractFeatureVector35 } from './src/lib/historicalMlCorpus.ts';
 import {
+  buildRealCorpusFromLiveSamples,
+  extractFeatureVector35,
+} from './src/lib/historicalMlCorpus.ts';
+import {
+  computeSpecialistBBlendWeight,
+  createFrozenNeutralBaseModel,
+  getGeminiDecisionShadowStatus,
   predictTwoSpecialistBrainV2,
   runServerGeminiDecisionCheck,
   runServerGeminiEodReflection,
   trainTwoSpecialistBrainV2,
 } from './src/lib/hybridBrain.ts';
+import { fetchUpstoxLiveOptionChain } from './src/lib/upstoxOptionChain.ts';
 import { runRollingWalkForwardBenchmark } from './src/lib/mlBenchmarkFramework.ts';
 import {
   computeFeatureCorrelationMatrix,
@@ -105,6 +112,7 @@ import {
 import { isSqlConfigured } from './src/db/index.ts';
 import {
   ALLOWED_POSTGRES_TABLES,
+  appendAiDecisionRationalePg,
   cleanPreTodayRecordsPg,
   deactivateActiveBrokerTokenPg,
   ensureDefaultRecordsPg,
@@ -119,6 +127,8 @@ import {
   loadMarketArchivesPg,
   loadModelSnapshotPg,
   loadReadinessStatePg,
+  loadRealStreamTrainingCorpusPg,
+  loadShadowVetoSummaryPg,
   logAiDecisionPg,
   logPositionAdjustmentPg,
   logUserUsageEventPg,
@@ -249,8 +259,12 @@ async function startServer(): Promise<void> {
     livePulseWsRef?.broadcastNow('PULSE_UPDATE');
   });
 
-  const corpusV2 = getOrBuildHistoricalCorpusV2();
   let liveMicroSamplesRef: LiveMicroSampleRecord[] = [...bootHydrated.liveSamples];
+  let realPgCorpusRef: ReturnType<typeof buildRealCorpusFromLiveSamples> = [];
+  const getRealCorpusV2 = () =>
+    realPgCorpusRef.length > 0
+      ? realPgCorpusRef
+      : buildRealCorpusFromLiveSamples(liveMicroSamplesRef);
   let previousChampionModel: TwoSpecialistBrainModelV2 | null =
     bootHydrated.modelState?.previousChampion ?? null;
   let eodMetaState = {
@@ -264,7 +278,7 @@ async function startServer(): Promise<void> {
   let bootSelfTest = bootHydrated.modelState
     ? verifyRetainedBrainModel({
         model: bootHydrated.modelState.champion,
-        corpus: corpusV2,
+        corpus: getRealCorpusV2(),
         expectedFingerprint: bootHydrated.modelState.predictionFingerprint,
       })
     : null;
@@ -274,32 +288,52 @@ async function startServer(): Promise<void> {
   } else if (bootHydrated.modelState?.previousChampion) {
     const prevSelfTest = verifyRetainedBrainModel({
       model: bootHydrated.modelState.previousChampion,
-      corpus: corpusV2,
+      corpus: getRealCorpusV2(),
     });
     if (prevSelfTest.passed) {
       activeBrainModel = bootHydrated.modelState.previousChampion;
       bootSelfTest = prevSelfTest;
       previousChampionModel = null;
     } else {
-      activeBrainModel = trainTwoSpecialistBrainV2({
-        corpus: corpusV2,
-        liveMicrostructureSamples: liveMicroSamplesRef,
-        version: 10,
-      });
-      bootSelfTest = verifyRetainedBrainModel({ model: activeBrainModel, corpus: corpusV2 });
+      activeBrainModel =
+        liveMicroSamplesRef.length >= 30
+          ? trainTwoSpecialistBrainV2({
+              corpus: getRealCorpusV2(),
+              liveMicrostructureSamples: liveMicroSamplesRef,
+              version: 10,
+            })
+          : createFrozenNeutralBaseModel(10);
+      bootSelfTest = verifyRetainedBrainModel({ model: activeBrainModel, corpus: getRealCorpusV2() });
     }
   } else {
-    activeBrainModel = trainTwoSpecialistBrainV2({
-      corpus: corpusV2,
-      liveMicrostructureSamples: liveMicroSamplesRef,
-      version: 10,
-    });
-    bootSelfTest = verifyRetainedBrainModel({ model: activeBrainModel, corpus: corpusV2 });
+    activeBrainModel =
+      liveMicroSamplesRef.length >= 30
+        ? trainTwoSpecialistBrainV2({
+            corpus: getRealCorpusV2(),
+            liveMicrostructureSamples: liveMicroSamplesRef,
+            version: 10,
+          })
+        : createFrozenNeutralBaseModel(10);
+    bootSelfTest = verifyRetainedBrainModel({ model: activeBrainModel, corpus: getRealCorpusV2() });
   }
 
-  // Compute initial rolling walk-forward benchmark once at boot so ML Workbench loads instantly
+  // Enforce conservative live-fill blend policy on restored models (0% until >= 60 LIVE_TRADE fills)
+  {
+    const maxAllowedB = computeSpecialistBBlendWeight(activeBrainModel.specialistB.liveSamplesCount);
+    if (activeBrainModel.specialistB.activeBlendWeight > maxAllowedB) {
+      activeBrainModel = {
+        ...activeBrainModel,
+        specialistB: {
+          ...activeBrainModel.specialistB,
+          activeBlendWeight: maxAllowedB,
+        },
+      };
+    }
+  }
+
+  // Compute initial rolling walk-forward benchmark strictly from real PostgreSQL samples (zero synthetic data)
   let latestWalkForwardReport: WalkForwardBenchmarkReport = runRollingWalkForwardBenchmark({
-    corpus: corpusV2,
+    corpus: getRealCorpusV2(),
     approvalThresholdPct: 58,
     capitalInr: executionEngine.getKillSwitchState().capitalInr,
   });
@@ -314,7 +348,7 @@ async function startServer(): Promise<void> {
       promoted: latestWalkForwardReport.promotionGate.passed,
       rolledBack: !latestWalkForwardReport.promotionGate.passed,
     };
-    bootSelfTest = verifyRetainedBrainModel({ model: activeBrainModel, corpus: corpusV2 });
+    bootSelfTest = verifyRetainedBrainModel({ model: activeBrainModel, corpus: getRealCorpusV2() });
     astraqStateStore.saveModelState({
       champion: activeBrainModel,
       previousChampion: previousChampionModel,
@@ -326,7 +360,11 @@ async function startServer(): Promise<void> {
 
   const commitAndPersistActiveModel = (
     nextModel: TwoSpecialistBrainModelV2,
-    metaPatch?: Partial<typeof eodMetaState>
+    metaPatch?: Partial<typeof eodMetaState>,
+    persistOpts?: {
+      trainingDataSource?: 'FROZEN_BASE_UNTIL_REAL_DATA' | 'REAL_STREAM_TRAINED';
+      realSampleCount?: number;
+    }
   ) => {
     if (nextModel.version > activeBrainModel.version) {
       previousChampionModel = activeBrainModel;
@@ -335,16 +373,27 @@ async function startServer(): Promise<void> {
     if (metaPatch) {
       eodMetaState = { ...eodMetaState, ...metaPatch };
     }
+    const corpusForCheck = getRealCorpusV2();
     const selfTest = verifyRetainedBrainModel({
       model: activeBrainModel,
-      corpus: corpusV2,
+      corpus: corpusForCheck,
     });
+    const realCount =
+      persistOpts?.realSampleCount ??
+      Math.max(corpusForCheck.length, realPgCorpusRef.length, liveMicroSamplesRef.length);
+    const trainingDataSource =
+      persistOpts?.trainingDataSource ??
+      (realCount >= 30 && activeBrainModel.specialistA.trainedSamples >= 30
+        ? 'REAL_STREAM_TRAINED'
+        : 'FROZEN_BASE_UNTIL_REAL_DATA');
     astraqStateStore.recordSelfTestReport(selfTest);
     astraqStateStore.saveModelState({
       champion: activeBrainModel,
       previousChampion: previousChampionModel,
       ...eodMetaState,
       predictionFingerprint: selfTest.predictionFingerprint,
+      trainingDataSource,
+      realSampleCount: realCount,
     });
     return selfTest;
   };
@@ -360,7 +409,7 @@ async function startServer(): Promise<void> {
     wsFeed,
     executionEngine,
     marketRecorder,
-    corpusV2,
+    getRealCorpusV2,
     seedLiveMicroSamples: liveMicroSamplesRef,
     getAccessToken: () => tokenLifecycleRef?.getActiveToken() ?? null,
     onUnauthorized401: (source, detail) => {
@@ -389,8 +438,25 @@ async function startServer(): Promise<void> {
       liveMicroSamplesRef = [...samples];
       astraqStateStore.saveLiveSamples(liveMicroSamplesRef);
     },
+    getRealPgCorpus: () => realPgCorpusRef,
+    onRefreshShadowVetoSummary: async () => {
+      if (!isSqlConfigured()) return;
+      const vetoSummary = await loadShadowVetoSummaryPg(getIstDateString()).catch(() => null);
+      if (vetoSummary) {
+        executionEngine.setShadowVetoSummary(vetoSummary);
+      }
+    },
     onEodMetadataChanged: (meta) => {
       eodMetaState = { ...meta };
+      const effectiveCount = Math.max(
+        getRealCorpusV2().length,
+        realPgCorpusRef.length,
+        liveMicroSamplesRef.length
+      );
+      const trainingDataSource =
+        effectiveCount >= 30 && activeBrainModel.specialistA.trainedSamples >= 30
+          ? 'REAL_STREAM_TRAINED'
+          : 'FROZEN_BASE_UNTIL_REAL_DATA';
       astraqStateStore.saveModelState({
         champion: activeBrainModel,
         previousChampion: previousChampionModel,
@@ -398,6 +464,8 @@ async function startServer(): Promise<void> {
         predictionFingerprint:
           astraqStateStore.getTelemetry(activeBrainModel.version).selfTest?.predictionFingerprint ??
           null,
+        trainingDataSource,
+        realSampleCount: effectiveCount,
       });
     },
     seedDecisionEvents: bootHydrated.decisionEvents,
@@ -432,6 +500,11 @@ async function startServer(): Promise<void> {
       if (!isSqlConfigured()) return null;
       if (pgHydrateTriggerRef) await pgHydrateTriggerRef();
       return await logAiDecisionPg(decision);
+    },
+    onAiDecisionShadowAudit: async ({ decisionId, rationaleSuffix }) => {
+      if (!isSqlConfigured()) return;
+      if (pgHydrateTriggerRef) await pgHydrateTriggerRef();
+      await appendAiDecisionRationalePg(decisionId, rationaleSuffix);
     },
     onCounterfactualOutcome: async (outcome) => {
       if (!isSqlConfigured()) return;
@@ -515,6 +588,23 @@ async function startServer(): Promise<void> {
         timestampMs: tick.updatedAtMs,
       });
     }
+    livePulseWsRef?.enqueueTickDelta(
+      {
+        instrumentKey: tick.instrumentKey,
+        symbol: tick.symbol,
+        ltp: tick.ltp,
+        prevClose: tick.prevClose,
+        changePct: tick.changePct,
+        bid: tick.bid,
+        ask: tick.ask,
+        spreadPct: tick.spreadPct,
+        volume: tick.volume,
+        oi: tick.oi,
+        updatedAtMs: tick.updatedAtMs,
+        liveSource: tick.liveSource,
+      },
+      wsFeed.getStatus().liveTickCount
+    );
     livePulseWsRef?.scheduleBroadcast();
   });
 
@@ -532,24 +622,30 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Restore persisted Firestore token (if any) & start 08:30 IST scheduler
-  await tokenLifecycle.start();
-
-  // Immediately stream real live Upstox market data on boot ONLY during active 08:30–15:50 IST trading window
-  const bootUpstoxToken = tokenLifecycle.getActiveToken();
-  if (bootUpstoxToken && wsFeed.getStatus().mode === 'AWAITING_TOKEN' && isUpstoxFeedWindowOpen()) {
-    const feedStatus = await wsFeed.connectLiveUpstoxV3(bootUpstoxToken);
-    autonomousDaemon.recordSystemEvent(
-      feedStatus.liveDataActive ? 'Live Upstox Market Stream Active' : 'Upstox Live Stream Initializing',
-      feedStatus.transportNotice ||
-        `Mode=${feedStatus.mode} · ${feedStatus.liveInstrumentsCount} live instruments hydrated`
-    );
-    if (feedStatus.liveDataActive) {
-      autonomousDaemon.triggerScanNow();
+  // Non-blocking boot helper: restores persisted Firestore/disk token, starts 08:30 IST scheduler,
+  // and connects real live Upstox market data (or enters clean MARKET_CLOSED_PAUSED state)
+  // immediately once port 3000 is listening so external network latency never delays startup.
+  const startTokenLifecycleAndFeedOnBoot = async (): Promise<void> => {
+    try {
+      await tokenLifecycle.start();
+      const bootUpstoxToken = tokenLifecycle.getActiveToken();
+      if (bootUpstoxToken && wsFeed.getStatus().mode === 'AWAITING_TOKEN' && isUpstoxFeedWindowOpen()) {
+        const feedStatus = await wsFeed.connectLiveUpstoxV3(bootUpstoxToken);
+        autonomousDaemon.recordSystemEvent(
+          feedStatus.liveDataActive ? 'Live Upstox Market Stream Active' : 'Upstox Live Stream Initializing',
+          feedStatus.transportNotice ||
+            `Mode=${feedStatus.mode} · ${feedStatus.liveInstrumentsCount} live instruments hydrated`
+        );
+        if (feedStatus.liveDataActive) {
+          autonomousDaemon.triggerScanNow();
+        }
+      } else if (bootUpstoxToken && !isUpstoxFeedWindowOpen()) {
+        await wsFeed.connectLiveUpstoxV3(bootUpstoxToken); // Stores token & enters clean MARKET_CLOSED_PAUSED state (0 API calls)
+      }
+    } catch (err) {
+      console.error('[Boot] Non-fatal Upstox token/feed startup error:', err);
     }
-  } else if (bootUpstoxToken && !isUpstoxFeedWindowOpen()) {
-    await wsFeed.connectLiveUpstoxV3(bootUpstoxToken); // Stores token & enters clean MARKET_CLOSED_PAUSED state (0 API calls)
-  }
+  };
 
   // 5. Daily 15% Production-Readiness Tracker (Gemini EOD Briefing + Google Tasks + Gmail)
   const readinessTracker = new ReadinessTrackerManager({
@@ -654,6 +750,10 @@ async function startServer(): Promise<void> {
       return { auditsSaved: 0, samplesSaved: 0, eventsSaved: 0, archivesSaved: 0, regimesSaved: 0 };
     }
     const todayIst = getIstDateString();
+    const freshVetoSummary = await loadShadowVetoSummaryPg(todayIst).catch(() => null);
+    if (freshVetoSummary) {
+      executionEngine.setShadowVetoSummary(freshVetoSummary);
+    }
     const ledgerSnap = executionEngine.exportDailyLedgerSnapshot(todayIst);
     const audits = executionEngine.getAuditRecords();
     const regimeDocs = buildRegimePerformanceDocs(audits);
@@ -676,8 +776,11 @@ async function startServer(): Promise<void> {
       lastWebhookReceivedAtIso: lifecycle.lastWebhookReceivedAtIso,
     };
 
+    const effectiveRealCount = Math.max(realPgCorpusRef.length, liveMicroSamplesRef.length);
     const trainingSource =
-      liveMicroSamplesRef.length >= 30 ? 'REAL_STREAM_TRAINED' : 'FROZEN_BASE_UNTIL_REAL_DATA';
+      effectiveRealCount >= 30 && activeBrainModel.specialistA.trainedSamples >= 30
+        ? 'REAL_STREAM_TRAINED'
+        : 'FROZEN_BASE_UNTIL_REAL_DATA';
 
     const [, samplesSaved, eventsSaved, archivesSaved, regimesSaved] = await Promise.all([
       saveDailyLedgerSnapshotPg({
@@ -699,7 +802,7 @@ async function startServer(): Promise<void> {
           updatedAtIso: new Date().toISOString(),
         },
         trainingSource,
-        liveMicroSamplesRef.length
+        effectiveRealCount
       ),
       saveReadinessStatePg(
         readinessStatus.overallCompletionPct,
@@ -723,7 +826,10 @@ async function startServer(): Promise<void> {
   };
 
   const ensurePostgresHydratedAndSyncedOnce = async (): Promise<void> => {
-    if (!isSqlConfigured()) return;
+    if (!isSqlConfigured()) {
+      autonomousDaemon.markPostgresHydrated();
+      return;
+    }
     if (pgInitialHydrationPromise) {
       await pgInitialHydrationPromise;
       return;
@@ -734,16 +840,29 @@ async function startServer(): Promise<void> {
         // 0. Ensure explicit default rows exist (`user_preferences` system_default + active frozen `model_registry`)
         await ensureDefaultRecordsPg(activeBrainModel);
 
-        const [pgModel, pgSamples, pgLedger, pgEvents, pgArchives, pgReadiness, lastCloseQuotes] =
-          await Promise.all([
-            loadModelSnapshotPg().catch(() => null),
-            loadLiveSamplesPg(2000).catch(() => []),
-            loadLatestDailyLedgerSnapshotPg(todayIst).catch(() => null),
-            loadDecisionEventsPg(50, todayIst).catch(() => []),
-            loadMarketArchivesPg(15).catch(() => []),
-            loadReadinessStatePg().catch(() => null),
-            loadLastClosingPricesPg().catch(() => []),
-          ]);
+        const [
+          pgModel,
+          pgSamples,
+          pgLedger,
+          pgEvents,
+          pgArchives,
+          pgReadiness,
+          lastCloseQuotes,
+          pgVetoSummary,
+        ] = await Promise.all([
+          loadModelSnapshotPg().catch(() => null),
+          loadLiveSamplesPg(2000).catch(() => []),
+          loadLatestDailyLedgerSnapshotPg(todayIst).catch(() => null),
+          loadDecisionEventsPg(50, todayIst).catch(() => []),
+          loadMarketArchivesPg(15).catch(() => []),
+          loadReadinessStatePg().catch(() => null),
+          loadLastClosingPricesPg().catch(() => []),
+          loadShadowVetoSummaryPg(todayIst).catch(() => null),
+        ]);
+
+        if (pgVetoSummary) {
+          executionEngine.setShadowVetoSummary(pgVetoSummary);
+        }
 
         // Hydrate real last closing quotes for off-hours paused UI display (zero dummy ticks)
         if (lastCloseQuotes.length > 0) {
@@ -773,21 +892,13 @@ async function startServer(): Promise<void> {
             dailyCounters: pgLedger.dailyCounters,
             todayIst,
           });
+          autonomousDaemon.reconcileOpenPositionsFromLedger();
         }
         if (pgSamples.length > 0) {
           autonomousDaemon.mergeCloudLiveSamples(pgSamples);
         }
         if (pgEvents.length > 0) {
           autonomousDaemon.mergeDecisionEvents(pgEvents);
-        }
-        if (pgArchives.length > 0) {
-          const merged = marketRecorder.mergeCloudArchives(pgArchives);
-          if (merged.mergedBars > 0) {
-            latestReplayReport = runRealOptionChainReplay({
-              archives: marketRecorder.getAllArchivesChronological(),
-              lots: 1,
-            });
-          }
         }
         if (pgReadiness) {
           readinessTracker.mergeCloudState(
@@ -798,17 +909,31 @@ async function startServer(): Promise<void> {
           if (
             pgModel.champion.version > activeBrainModel.version ||
             (pgModel.champion.version === activeBrainModel.version &&
-              pgModel.champion.specialistB.totalMicrostructureSamples >
-                activeBrainModel.specialistB.totalMicrostructureSamples)
+              (pgModel.champion.specialistB.totalMicrostructureSamples >
+                activeBrainModel.specialistB.totalMicrostructureSamples ||
+                pgModel.champion.updatedAt > activeBrainModel.updatedAt))
           ) {
             const check = verifyRetainedBrainModel({
               model: pgModel.champion,
-              corpus: corpusV2,
-              expectedFingerprint: pgModel.predictionFingerprint,
+              corpus: getRealCorpusV2(),
+              // Authoritative higher-version PostgreSQL model migrates cleanly even if stored
+              // under an older corpus-dependent fingerprint; canonical fixed-probe fingerprint
+              // is re-saved immediately below.
+              expectedFingerprint: null,
             });
             if (check.passed) {
+              const clampedChampion = {
+                ...pgModel.champion,
+                specialistB: {
+                  ...pgModel.champion.specialistB,
+                  activeBlendWeight: Math.min(
+                    pgModel.champion.specialistB.activeBlendWeight,
+                    computeSpecialistBBlendWeight(pgModel.champion.specialistB.liveSamplesCount)
+                  ),
+                },
+              };
               previousChampionModel = pgModel.previousChampion ?? previousChampionModel;
-              commitAndPersistActiveModel(pgModel.champion, {
+              commitAndPersistActiveModel(clampedChampion, {
                 lastAutoTrainIstDate: pgModel.lastAutoTrainIstDate,
                 lastMlTrainIso: pgModel.lastMlTrainIso,
                 lastMlTrainOutcome: pgModel.lastMlTrainOutcome,
@@ -818,12 +943,46 @@ async function startServer(): Promise<void> {
           }
         }
 
-        // 2. Enable continuous write-through & sync full current state to PostgreSQL
+        // 2. Enable continuous write-through & unlock autonomous daemon immediately after
+        // essential ledger + model + samples are hydrated (keeps /api/v3/overview < 1s on cold boot).
         pgWriteThroughActive = true;
         astraqStateStore.enablePostgresWriteThrough();
-        await syncAllRuntimeStateToPostgres();
+        autonomousDaemon.markPostgresHydrated();
+        livePulseWsRef?.broadcastNow('PULSE_UPDATE');
+
+        // 3. Run heavy analytics (walk-forward GBDT benchmark, option-chain replay, full PG writeback)
+        // asynchronously in the background so HTTP requests never block or time out.
+        void (async () => {
+          try {
+            const realPgBundle = await loadRealStreamTrainingCorpusPg().catch(() => null);
+            if (realPgBundle && realPgBundle.corpus.length > 0) {
+              realPgCorpusRef = realPgBundle.corpus;
+              if (realPgBundle.microSamples.length > 0) {
+                autonomousDaemon.mergeCloudLiveSamples(realPgBundle.microSamples);
+              }
+              latestWalkForwardReport = runRollingWalkForwardBenchmark({
+                corpus: realPgCorpusRef,
+                approvalThresholdPct: 58,
+                capitalInr: executionEngine.getKillSwitchState().capitalInr,
+              });
+            }
+            if (pgArchives.length > 0) {
+              const merged = marketRecorder.mergeCloudArchives(pgArchives);
+              if (merged.mergedBars > 0) {
+                latestReplayReport = runRealOptionChainReplay({
+                  archives: marketRecorder.getAllArchivesChronological(),
+                  lots: 1,
+                });
+              }
+            }
+            await syncAllRuntimeStateToPostgres();
+            livePulseWsRef?.broadcastNow('PULSE_UPDATE');
+          } catch (bgErr) {
+            console.error('[CloudSQL] Background analytics hydration error:', bgErr);
+          }
+        })();
       } catch (err) {
-        console.error('[CloudSQL] Lazy first-request hydration failed:', err);
+        console.error('[CloudSQL] Initial hydration failed (trading remains gated until retry succeeds):', err);
         pgInitialHydrationPromise = null;
       }
     })();
@@ -1262,9 +1421,9 @@ async function startServer(): Promise<void> {
         latestGeminiReflection?: string | null;
       };
       const cloudVer = typeof mm.version === 'number' && Number.isInteger(mm.version) ? mm.version : 0;
-      if (cloudVer > activeBrainModel.version && cloudVer <= 1000) {
+      if (cloudVer > activeBrainModel.version && cloudVer <= 1000 && liveMicroSamplesRef.length >= 30) {
         const rebuilt = trainTwoSpecialistBrainV2({
-          corpus: corpusV2,
+          corpus: getRealCorpusV2(),
           liveMicrostructureSamples: liveMicroSamplesRef,
           version: cloudVer,
         });
@@ -1361,6 +1520,7 @@ async function startServer(): Promise<void> {
       mlLive: {
         modelId: activeBrainModel.modelId,
         version: activeBrainModel.version,
+        walkForwardRunId: latestWalkForwardReport.runId,
         specialistB: activeBrainModel.specialistB,
         guardrail: activeBrainModel.guardrail,
         persistence: astraqStateStore.getTelemetry(activeBrainModel.version),
@@ -1385,7 +1545,24 @@ async function startServer(): Promise<void> {
     };
   };
 
-  // --- Lightweight High-Frequency Live Pulse Endpoint (fallback if browser WebSocket /ws/v3 disconnects) ---
+  // --- Real-Time Server-Sent Events (SSE) Push Stream (50ms Upstox tick deltas over standard HTTP) ---
+  app.get('/api/v3/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+    livePulseWsRef?.addSseClient(res);
+    req.on('close', () => {
+      try {
+        res.end();
+      } catch {
+        // Ignore close error
+      }
+    });
+  });
+
+  // --- Lightweight High-Frequency Live Pulse Endpoint (last-resort fallback if both WS & SSE disconnect) ---
   app.get('/api/v3/live-pulse', (_req, res) => {
     try {
       res.json(buildLivePulsePayload());
@@ -1397,7 +1574,7 @@ async function startServer(): Promise<void> {
   // --- PulseOptimus_Gemini_v3 Unified Overview (full initial hydration) ---
   app.get('/api/v3/overview', async (_req, res) => {
     try {
-      void ensurePostgresHydratedAndSyncedOnce();
+      await ensurePostgresHydratedAndSyncedOnce();
       const execution = executionEngine.getExecutionAuditSummary();
       const wsStatus = wsFeed.getStatus();
       const recorder = marketRecorder.getRecorderSummary();
@@ -1534,8 +1711,6 @@ async function startServer(): Promise<void> {
         regimeMultiplier: Math.max(0.5, playbook.effectiveSizeMultiplier || 1),
         indiaVix: vix,
         spreadOffsetPts: playbook.spreadShortLegOffsetPts,
-        simulatedChaseDriftPct:
-          body.simulatedChaseDriftPct !== undefined ? Number(body.simulatedChaseDriftPct) : undefined,
       });
 
       res.json({ ...result, playbook });
@@ -1587,14 +1762,16 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/execution/ws/simulate-stale', (_req, res) => {
-    wsFeed.simulateStaleFeedForTest(6);
-    res.json({ wsFeed: wsFeed.getStatus(), killSwitch: executionEngine.getKillSwitchState() });
-  });
-
   app.post('/api/execution/ws/reconnect', async (req, res) => {
     const token = typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
-    const status = token ? await wsFeed.connectLiveUpstoxV3(token) : wsFeed.switchToSimulated();
+    if (!token) {
+      res.status(400).json({
+        error: 'Valid Upstox accessToken required (simulated mode disabled).',
+        wsFeed: wsFeed.getStatus(),
+      });
+      return;
+    }
+    const status = await wsFeed.connectLiveUpstoxV3(token);
     res.json({ wsFeed: status, killSwitch: executionEngine.getKillSwitchState() });
   });
 
@@ -1610,7 +1787,12 @@ async function startServer(): Promise<void> {
   app.post('/api/ml/predict', async (req, res) => {
     try {
       const b = req.body ?? {};
-      const spot = Number(b.spotPrice ?? wsFeed.getTick('NSE_INDEX|Nifty 50')?.ltp ?? 25184);
+      const liveNiftyLtp = wsFeed.getTick('NSE_INDEX|Nifty 50')?.ltp ?? 0;
+      const spot = Number(b.spotPrice ?? liveNiftyLtp);
+      if (!Number.isFinite(spot) || spot <= 0) {
+        res.status(400).json({ error: 'Live NIFTY 50 spot price unavailable — refusing synthetic fallback.' });
+        return;
+      }
       const direction = b.direction === 'BUY_PUT' ? 'BUY_PUT' : 'BUY_CALL';
       const x35 = extractFeatureVector35({
         direction,
@@ -1645,31 +1827,67 @@ async function startServer(): Promise<void> {
       });
 
       const pred = predictTwoSpecialistBrainV2(activeBrainModel, x35, true);
+      let geminiDecisionError: string | null = null;
       if (b.includeGeminiDecision === true) {
-        const gem = await runServerGeminiDecisionCheck({
-          direction,
-          spotPrice: spot,
-          calibratedProbPct: pred.calibratedProbPct,
-          specialistAProb: pred.specialistAProb,
-          specialistBProb: pred.specialistBProb,
-          topContributors: pred.topContributors,
-        });
+        const gem = await runServerGeminiDecisionCheck(
+          {
+            symbol: typeof b.symbol === 'string' ? b.symbol : 'NIFTY',
+            direction,
+            spotPrice: spot,
+            calibratedProbPct: pred.calibratedProbPct,
+            specialistAProb: pred.specialistAProb,
+            specialistBProb: pred.specialistBProb,
+            waveLegNumber: Number(b.waveLegNumber ?? 1),
+            minsSinceLastSl: Number(b.minsSinceLastSl ?? 140),
+            minutesOfDayIst: Number(b.minutesOfDayIst ?? 605),
+            indiaVix: Number(b.indiaVix ?? 14.5),
+            vixChangePct: Number(b.vix5dChangePct ?? 0),
+            bidAskSpreadPct: Number(b.bidAskSpreadPct ?? 0.32),
+            gatesPassed: Number(b.gatesPassed ?? 5),
+            dte: Number(b.dte ?? 2),
+            topContributors: pred.topContributors,
+          },
+          {
+            symbol: typeof b.symbol === 'string' ? b.symbol : undefined,
+            bypassCooldown: true,
+          }
+        );
         if (gem.ok) {
           pred.geminiDecisionProbPct = gem.approveProbPct;
+          pred.geminiApproveConfidence = gem.approveConfidence;
           pred.geminiRiskTag = gem.riskTag;
+          pred.geminiQualityScore = gem.qualityScore;
+          pred.geminiQualityLabel = gem.qualityLabel;
+          pred.geminiQualityConfidence = gem.qualityConfidence;
+          pred.geminiShadowStatus = 'OK';
+        } else {
+          pred.geminiShadowStatus = gem.skippedReason ?? 'ERROR';
+          geminiDecisionError = gem.error ?? null;
         }
       }
-      res.json({ prediction: pred, featureVector35: x35 });
+      res.json({
+        prediction: pred,
+        featureVector35: x35,
+        ...(geminiDecisionError ? { geminiDecisionError } : {}),
+        geminiDecisionShadow: getGeminiDecisionShadowStatus(),
+      });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'ML prediction failed' });
     }
+  });
+
+  app.get('/api/ml/decision-shadow/status', (_req, res) => {
+    res.json({
+      ok: true,
+      ...getGeminiDecisionShadowStatus(),
+    });
   });
 
   app.post('/api/ml/benchmark/walk-forward', (req, res) => {
     try {
       const threshold = Math.min(85, Math.max(45, Number(req.body?.approvalThresholdPct ?? 58)));
       latestWalkForwardReport = runRollingWalkForwardBenchmark({
-        corpus: corpusV2,
+        corpus: getRealCorpusV2(),
         approvalThresholdPct: threshold,
         capitalInr: executionEngine.getKillSwitchState().capitalInr,
       });
@@ -1681,42 +1899,83 @@ async function startServer(): Promise<void> {
 
   app.post('/api/ml/train-eod', async (req, res) => {
     try {
+      await ensurePostgresHydratedAndSyncedOnce();
       const todayIst = getIstDateString();
       const forceRetrain = Boolean(req.body?.forceRetrain);
+      const forcePersistTrained = Boolean(req.body?.forcePersistTrained);
+      const requestedVersion =
+        typeof req.body?.targetVersion === 'number' &&
+        Number.isInteger(req.body.targetVersion) &&
+        req.body.targetVersion >= activeBrainModel.version
+          ? req.body.targetVersion
+          : null;
+
+      // Refresh real PostgreSQL stream training corpus (zero synthetic data)
+      const pgBundle = await loadRealStreamTrainingCorpusPg();
+      if (pgBundle.corpus.length > 0) {
+        realPgCorpusRef = pgBundle.corpus;
+      }
+      if (pgBundle.microSamples.length > 0) {
+        autonomousDaemon.mergeCloudLiveSamples(pgBundle.microSamples);
+      }
+
+      const realCorpus = getRealCorpusV2();
+      if (realCorpus.length < 30) {
+        res.json({
+          smartSkipped: true,
+          reason: `Base model v${activeBrainModel.version} frozen (${realCorpus.length}/30 real PostgreSQL samples collected) — zero synthetic retraining.`,
+          model: activeBrainModel,
+          walkForward: latestWalkForwardReport,
+          realCorpusStats: pgBundle.stats,
+        });
+        return;
+      }
       if (!forceRetrain && activeBrainModel.guardrail.lastRunIstDate === todayIst) {
         res.json({
           smartSkipped: true,
           reason: `15:31 IST Smart Skip: Champion v${activeBrainModel.version} already validated for ${todayIst}.`,
           model: activeBrainModel,
           walkForward: latestWalkForwardReport,
+          realCorpusStats: pgBundle.stats,
         });
         return;
       }
 
-      const nextVersion = astraqStateStore.getNextMonotonicVersion(activeBrainModel.version);
+      const trainVersion =
+        requestedVersion ?? astraqStateStore.getNextMonotonicVersion(activeBrainModel.version);
       const challenger = trainTwoSpecialistBrainV2({
-        corpus: corpusV2,
+        corpus: realCorpus,
         liveMicrostructureSamples: liveMicroSamplesRef,
-        version: nextVersion,
+        version: trainVersion,
       });
 
       const wf = runRollingWalkForwardBenchmark({
-        corpus: corpusV2,
+        corpus: realCorpus,
         approvalThresholdPct: 58,
         capitalInr: executionEngine.getKillSwitchState().capitalInr,
       });
       latestWalkForwardReport = wf;
 
-      const promoted = wf.promotionGate.passed;
+      const promoted = wf.promotionGate.passed || forcePersistTrained;
       const nowIso = new Date().toISOString();
+      const outcomeLabel = wf.promotionGate.passed
+        ? `AstraQ Promoted Real-Stream v${challenger.version} on ${realCorpus.length} PG samples (Net PF ${wf.aggregateGbdt.netProfitFactor.toFixed(
+            2
+          )}, AUC ${wf.aggregateGbdt.rocAuc.toFixed(3)}, Brier ${wf.aggregateGbdt.brierScore.toFixed(4)})`
+        : forcePersistTrained
+          ? `AstraQ Trained & Persisted Real-Stream v${challenger.version} on ${realCorpus.length} PG samples (OOS AUC ${wf.aggregateGbdt.rocAuc.toFixed(
+              3
+            )}, Brier ${wf.aggregateGbdt.brierScore.toFixed(4)}, Net PF ${wf.aggregateGbdt.netProfitFactor.toFixed(2)})`
+          : `AstraQ Rollback kept Champion v${activeBrainModel.version}`;
+
       if (promoted) {
         challenger.guardrail = {
           lastRunIstDate: todayIst,
           smartSkipped: false,
           skipReason: null,
-          promoted: true,
+          promoted: wf.promotionGate.passed,
           rolledBack: false,
-          rollbackReason: null,
+          rollbackReason: wf.promotionGate.passed ? null : wf.promotionGate.reasons.join(' | '),
           championVersion: challenger.version,
           challengerVersion: challenger.version,
           oosProfitFactor: wf.aggregateGbdt.netProfitFactor,
@@ -1724,13 +1983,34 @@ async function startServer(): Promise<void> {
           oosBrierScore: wf.aggregateGbdt.brierScore,
           oosApprovals: wf.aggregateGbdt.approvals,
         };
-        commitAndPersistActiveModel(challenger, {
-          lastAutoTrainIstDate: todayIst,
-          lastMlTrainIso: nowIso,
-          lastMlTrainOutcome: `AstraQ Promoted Champion v${challenger.version} (Net PF ${wf.aggregateGbdt.netProfitFactor.toFixed(
-            2
-          )}, AUC ${wf.aggregateGbdt.rocAuc.toFixed(3)})`,
-        });
+        const selfTest = commitAndPersistActiveModel(
+          challenger,
+          {
+            lastAutoTrainIstDate: todayIst,
+            lastMlTrainIso: nowIso,
+            lastMlTrainOutcome: outcomeLabel,
+          },
+          {
+            trainingDataSource: 'REAL_STREAM_TRAINED',
+            realSampleCount: realCorpus.length,
+          }
+        );
+        // Await explicit PostgreSQL persistence before returning response
+        await Promise.all([
+          saveLiveSamplesPg(liveMicroSamplesRef),
+          saveModelSnapshotPg(
+            {
+              schemaVersion: 1,
+              champion: activeBrainModel,
+              previousChampion: previousChampionModel,
+              ...eodMetaState,
+              predictionFingerprint: selfTest.predictionFingerprint,
+              updatedAtIso: nowIso,
+            },
+            'REAL_STREAM_TRAINED',
+            realCorpus.length
+          ),
+        ]);
       } else {
         activeBrainModel.guardrail = {
           ...activeBrainModel.guardrail,
@@ -1744,7 +2024,7 @@ async function startServer(): Promise<void> {
         commitAndPersistActiveModel(activeBrainModel, {
           lastAutoTrainIstDate: todayIst,
           lastMlTrainIso: nowIso,
-          lastMlTrainOutcome: `AstraQ Rollback kept Champion v${activeBrainModel.version}`,
+          lastMlTrainOutcome: outcomeLabel,
         });
       }
 
@@ -1758,15 +2038,24 @@ async function startServer(): Promise<void> {
         p95DrawdownInr: wf.monteCarlo.p95MaxDrawdownInr,
       });
       if (geminiReflection.ok && geminiReflection.reflection) {
-        commitAndPersistActiveModel(activeBrainModel, {
-          latestGeminiReflection: geminiReflection.reflection,
-        });
+        commitAndPersistActiveModel(
+          activeBrainModel,
+          {
+            latestGeminiReflection: geminiReflection.reflection,
+          },
+          {
+            trainingDataSource: 'REAL_STREAM_TRAINED',
+            realSampleCount: realCorpus.length,
+          }
+        );
       }
 
       res.json({
         smartSkipped: false,
         promoted,
+        walkForwardGatePassed: wf.promotionGate.passed,
         rolledBack: !promoted,
+        realCorpusStats: pgBundle.stats,
         model: activeBrainModel,
         walkForward: wf,
         persistence: astraqStateStore.getTelemetry(activeBrainModel.version),
@@ -1784,7 +2073,7 @@ async function startServer(): Promise<void> {
       const group: CorrelationFeatureGroup =
         rawGroup === 'structural10' || rawGroup === 'top16' ? rawGroup : 'top12';
       const report = computeFeatureCorrelationMatrix({
-        corpus: corpusV2,
+        corpus: getRealCorpusV2(),
         specialistA: activeBrainModel.specialistA,
         group,
       });
@@ -1798,7 +2087,7 @@ async function startServer(): Promise<void> {
     try {
       const config = sanitizeTunedGbdtConfig(req.body ?? {});
       const result = runHyperparameterDebugExperiment({
-        corpus: corpusV2,
+        corpus: getRealCorpusV2(),
         config,
         championRef: {
           oosRocAuc: latestWalkForwardReport.aggregateGbdt.rocAuc,
@@ -1828,7 +2117,7 @@ async function startServer(): Promise<void> {
         : 'learningRate';
       const baseConfig = sanitizeTunedGbdtConfig(req.body?.baseConfig ?? {});
       const sweep = runHyperparameterSensitivitySweep({
-        corpus: corpusV2,
+        corpus: getRealCorpusV2(),
         baseConfig,
         paramKey,
       });
@@ -1840,6 +2129,14 @@ async function startServer(): Promise<void> {
 
   app.post('/api/ml/tune/promote', (req, res) => {
     try {
+      const realCorpus = getRealCorpusV2();
+      if (realCorpus.length < 120) {
+        res.status(400).json({
+          promoted: false,
+          error: `Awaiting real PostgreSQL samples (${realCorpus.length}/120 collected) — zero synthetic model promotion.`,
+        });
+        return;
+      }
       const config = sanitizeTunedGbdtConfig(req.body ?? {});
       const gbdtParams = {
         numTrees: config.numTrees,
@@ -1851,14 +2148,14 @@ async function startServer(): Promise<void> {
       };
       const nextVersion = astraqStateStore.getNextMonotonicVersion(activeBrainModel.version);
       const challenger = trainTwoSpecialistBrainV2({
-        corpus: corpusV2,
+        corpus: realCorpus,
         liveMicrostructureSamples: liveMicroSamplesRef,
         version: nextVersion,
         gbdtParams,
       });
 
       const wf = runRollingWalkForwardBenchmark({
-        corpus: corpusV2,
+        corpus: realCorpus,
         approvalThresholdPct: config.approvalThresholdPct,
         capitalInr: executionEngine.getKillSwitchState().capitalInr,
         gbdtParams,
@@ -1927,11 +2224,21 @@ async function startServer(): Promise<void> {
     res.json(archive);
   });
 
-  app.post('/api/recorder/capture-now', (_req, res) => {
+  app.post('/api/recorder/capture-now', async (_req, res) => {
     const niftyTick = wsFeed.getTick('NSE_INDEX|Nifty 50');
     if (!niftyTick || (niftyTick.liveSource !== 'LIVE_WS' && niftyTick.liveSource !== 'LIVE_REST') || niftyTick.ltp <= 0) {
       res.status(400).json({
         error: 'Live Upstox NIFTY 50 quote unavailable. Refusing to record synthetic snapshot.',
+      });
+      return;
+    }
+    const token = tokenLifecycleRef?.getActiveToken() ?? null;
+    const liveChainRes = token
+      ? await fetchUpstoxLiveOptionChain(token, 'WEEKLY').catch(() => null)
+      : null;
+    if (!liveChainRes || !liveChainRes.ok || liveChainRes.strikes.length === 0) {
+      res.status(503).json({
+        error: 'Live Upstox NIFTY option chain unavailable. Refusing to fabricate Black-Scholes strikes.',
       });
       return;
     }
@@ -1941,7 +2248,7 @@ async function startServer(): Promise<void> {
       Math.floor(nowIst.getUTCMinutes() / 5) * 5
     ).padStart(2, '0')}`;
     const spot = niftyTick.ltp;
-    const vix = wsFeed.getTick('NSE_INDEX|India VIX')?.ltp ?? 14.0;
+    const vix = wsFeed.getTick('NSE_INDEX|India VIX')?.ltp ?? 0;
     const fut = wsFeed.getTick('NSE_FO|NIFTY_FUT_ACTIVE')?.ltp ?? spot;
 
     const snap = buildCompactOptionChainSnapshot({
@@ -1952,11 +2259,12 @@ async function startServer(): Promise<void> {
       spotLow: spot,
       spotClose: spot,
       indiaVix: vix,
-      dte: 2.5,
+      dte: 0,
       futuresBasis: fut - spot,
       futuresVwap: fut,
       futuresRvol: 1.0,
       breadthPct: 0,
+      liveStrikes: liveChainRes.strikes,
     });
     const meta = marketRecorder.recordBar(snap);
     res.json({ captured: snap, meta, recorder: marketRecorder.getRecorderSummary() });
@@ -2316,6 +2624,10 @@ async function startServer(): Promise<void> {
     console.log(
       `[PulseOptimus_Gemini_v3] Listening on http://0.0.0.0:${PORT} | Mode=${executionEngine.getExecutionMode()} | SettingsLocked=READ_ONLY | WS=/ws/v3 | EngineReady=${Boolean(engine)}`
     );
+    // Eagerly hydrate PostgreSQL + Upstox token/feed right after binding port 3000
+    // (trading stays gated until PostgreSQL hydration completes).
+    void ensurePostgresHydratedAndSyncedOnce();
+    void startTokenLifecycleAndFeedOnBoot();
   });
 
   const shutdown = async () => {
@@ -2336,4 +2648,28 @@ function round2(v: number): number {
   return Number(v.toFixed(2));
 }
 
-void startServer();
+const recordFatalTrace = (tag: string, err: unknown): void => {
+  const ts = new Date().toISOString();
+  const detail = err instanceof Error ? `${err.name}: ${err.message}\n${err.stack ?? ''}` : String(err);
+  console.error(`[${tag}] ${ts} ${detail}`);
+  try {
+    const dir = path.resolve(process.cwd(), '.data');
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'last-crash.log'), `\n--- ${ts} [${tag}] ---\n${detail}\n`);
+  } catch {
+    // ignore disk log errors
+  }
+};
+
+process.on('unhandledRejection', (reason) => {
+  recordFatalTrace('UNHANDLED_REJECTION', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  recordFatalTrace('UNCAUGHT_EXCEPTION', err);
+});
+
+startServer().catch((err) => {
+  recordFatalTrace('START_SERVER_FAILED', err);
+  process.exit(1);
+});

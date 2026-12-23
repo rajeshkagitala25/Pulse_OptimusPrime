@@ -473,6 +473,48 @@ export function runHyperparameterDebugExperiment(args: {
   const sorted = [...args.corpus].sort((a, b) => a.timestampMs - b.timestampMs);
   const n = sorted.length;
 
+  if (n < 20) {
+    return {
+      runId: `TUNE-AWAIT-${Date.now().toString(36).toUpperCase()}`,
+      ranAt: new Date().toISOString(),
+      durationMs: Math.max(1, Date.now() - t0),
+      config,
+      metrics: {
+        trainRocAuc: 0,
+        oosRocAuc: 0,
+        overfitGapAuc: 0,
+        trainLogLoss: 0,
+        oosLogLoss: 0,
+        rawBrier: 0,
+        calibratedBrier: 0,
+        oosApprovals: 0,
+        oosWinRatePct: 0,
+        oosNetProfitFactor: 0,
+        oosNetExpectancyInr: 0,
+        oosTotalNetPnlInr: 0,
+        serializedBytes: 0,
+        withinFirestoreCap: true,
+        totalNodes: 0,
+        avgLeavesPerTree: 0,
+      },
+      deltaVsChampion: {
+        oosRocAucDelta: 0,
+        oosNetPfDelta: 0,
+        brierDelta: 0,
+        bytesDelta: 0,
+      },
+      diagnosis: {
+        fitState: 'WELL_REGULARIZED',
+        headline: `Awaiting real PostgreSQL stream samples (${n}/20 collected) — zero synthetic tuning data.`,
+        recommendations: [
+          'Base model remains frozen while genuine Upstox live stream outcomes accumulate in PostgreSQL.',
+        ],
+      },
+      learningCurve: [],
+      topFeatures: [],
+    };
+  }
+
   const trainEnd = Math.floor(n * 0.7);
   const calEnd = Math.floor(n * 0.85);
   const trainSet = sorted.slice(0, trainEnd);

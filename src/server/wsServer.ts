@@ -104,18 +104,39 @@ export class CockpitWsServer {
   }
 }
 
+export interface LiveTickDeltaPayload {
+  instrumentKey: string;
+  symbol?: string;
+  ltp: number;
+  prevClose?: number;
+  changePct?: number;
+  bid: number;
+  ask: number;
+  spreadPct: number;
+  volume: number;
+  oi: number;
+  updatedAtMs: number;
+  liveSource?: string;
+}
+
 /**
- * High-Frequency V3 Live Pulse WebSocket Server (`/ws/v3`).
- * Eliminates the 2-second HTTP polling lag by pushing real-time snapshots to all connected
- * desktop/mobile browsers within ~250ms of incoming Upstox ticks and immediately on fills/exits/events.
+ * High-Frequency V3 Live Pulse Server (`/ws/v3` WebSocket + `/api/v3/stream` SSE).
+ * Streams ultra-lightweight `TICK_BATCH` deltas (~300 B) within 50ms of every incoming Upstox tick
+ * and pushes full state `PULSE_UPDATE` snapshots immediately on fills/exits/events (and at most 1/sec
+ * during continuous tick bursts), eliminating both 55 KB serialization lag and 5s HTTP fallback lag.
  */
 export class LivePulseWsServer {
   private readonly wss: WebSocketServer;
+  private readonly sseClients = new Set<http.ServerResponse>();
   private readonly buildPulsePayload: () => unknown;
   private throttleTimer: ReturnType<typeof setTimeout> | null = null;
+  private tickFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private lastBroadcastMs = 0;
-  private readonly minBroadcastIntervalMs = 250;
+  private readonly minBroadcastIntervalMs = 1_000;
+  private readonly tickBatchWindowMs = 50;
+  private pendingTickDeltas = new Map<string, LiveTickDeltaPayload>();
+  private latestLiveTickCount = 0;
 
   constructor(buildPulsePayload: () => unknown) {
     this.buildPulsePayload = buildPulsePayload;
@@ -142,7 +163,7 @@ export class LivePulseWsServer {
 
     // Periodic 3s heartbeat pulse so IST clock & cycle counters stay fresh even outside market hours
     this.keepaliveTimer = setInterval(() => {
-      if (this.wss.clients.size > 0) {
+      if (this.getClientCount() > 0) {
         this.broadcastNow('PULSE_UPDATE');
       }
     }, 3_000);
@@ -155,15 +176,71 @@ export class LivePulseWsServer {
     });
   }
 
+  /**
+   * Registers a Server-Sent Events (SSE) HTTP response stream (`/api/v3/stream`) so browsers
+   * behind proxies that block WebSocket upgrades still receive 50ms real-time tick pushes.
+   */
+  addSseClient(res: http.ServerResponse): void {
+    this.sseClients.add(res);
+    res.on('close', () => {
+      this.sseClients.delete(res);
+    });
+    try {
+      const payload = JSON.stringify({
+        type: 'PULSE_SNAPSHOT',
+        timestampMs: Date.now(),
+        data: this.buildPulsePayload(),
+      });
+      res.write(`data: ${payload}\n\n`);
+    } catch {
+      this.sseClients.delete(res);
+    }
+  }
+
   getClientCount(): number {
-    return this.wss.clients.size;
+    return this.wss.clients.size + this.sseClients.size;
   }
 
   /**
-   * Throttled broadcast (~250ms window) triggered on high-frequency Upstox ticks.
+   * Micro-batched ultra-low-latency tick push (~50ms window, ~300 bytes JSON) for zero-lag UI quotes.
+   */
+  enqueueTickDelta(tick: LiveTickDeltaPayload, liveTickCount?: number): void {
+    if (this.getClientCount() === 0) return;
+    this.pendingTickDeltas.set(tick.instrumentKey, tick);
+    if (typeof liveTickCount === 'number' && liveTickCount > this.latestLiveTickCount) {
+      this.latestLiveTickCount = liveTickCount;
+    }
+    if (this.tickFlushTimer) return;
+    this.tickFlushTimer = setTimeout(() => {
+      this.tickFlushTimer = null;
+      this.flushTickDeltas();
+    }, this.tickBatchWindowMs);
+    this.tickFlushTimer.unref();
+  }
+
+  private flushTickDeltas(): void {
+    if (this.pendingTickDeltas.size === 0 || this.getClientCount() === 0) {
+      this.pendingTickDeltas.clear();
+      return;
+    }
+    const ticks = Array.from(this.pendingTickDeltas.values());
+    this.pendingTickDeltas.clear();
+    const now = Date.now();
+    this.fanOutSerialized(
+      JSON.stringify({
+        type: 'TICK_BATCH',
+        timestampMs: now,
+        liveTickCount: this.latestLiveTickCount,
+        ticks,
+      })
+    );
+  }
+
+  /**
+   * Throttled full-state snapshot broadcast (1s window) alongside 50ms tick deltas.
    */
   scheduleBroadcast(): void {
-    if (this.wss.clients.size === 0) return;
+    if (this.getClientCount() === 0) return;
     const now = Date.now();
     const elapsed = now - this.lastBroadcastMs;
     if (elapsed >= this.minBroadcastIntervalMs) {
@@ -174,15 +251,15 @@ export class LivePulseWsServer {
     this.throttleTimer = setTimeout(() => {
       this.throttleTimer = null;
       this.broadcastNow('PULSE_UPDATE');
-    }, Math.max(40, this.minBroadcastIntervalMs - elapsed));
+    }, Math.max(80, this.minBroadcastIntervalMs - elapsed));
     this.throttleTimer.unref();
   }
 
   /**
-   * Immediate broadcast triggered on order fills, SL trails, exits, and model promotions.
+   * Immediate broadcast triggered on order fills, SL trails, exits, hydration, and model promotions.
    */
   broadcastNow(type: 'PULSE_SNAPSHOT' | 'PULSE_UPDATE' = 'PULSE_UPDATE'): void {
-    if (this.wss.clients.size === 0) return;
+    if (this.getClientCount() === 0) return;
     this.lastBroadcastMs = Date.now();
     try {
       const payload = JSON.stringify({
@@ -190,13 +267,31 @@ export class LivePulseWsServer {
         timestampMs: this.lastBroadcastMs,
         data: this.buildPulsePayload(),
       });
-      for (const client of this.wss.clients) {
-        if (client.readyState === WebSocket.OPEN) {
-          client.send(payload);
-        }
-      }
+      this.fanOutSerialized(payload);
     } catch {
       // Non-fatal
+    }
+  }
+
+  private fanOutSerialized(payload: string): void {
+    for (const client of this.wss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(payload);
+      }
+    }
+    if (this.sseClients.size > 0) {
+      const sseFrame = `data: ${payload}\n\n`;
+      for (const res of this.sseClients) {
+        if (res.writableEnded || res.destroyed) {
+          this.sseClients.delete(res);
+          continue;
+        }
+        try {
+          res.write(sseFrame);
+        } catch {
+          this.sseClients.delete(res);
+        }
+      }
     }
   }
 
@@ -216,6 +311,10 @@ export class LivePulseWsServer {
   }
 
   async close(): Promise<void> {
+    if (this.tickFlushTimer) {
+      clearTimeout(this.tickFlushTimer);
+      this.tickFlushTimer = null;
+    }
     if (this.throttleTimer) {
       clearTimeout(this.throttleTimer);
       this.throttleTimer = null;
@@ -224,6 +323,14 @@ export class LivePulseWsServer {
       clearInterval(this.keepaliveTimer);
       this.keepaliveTimer = null;
     }
+    for (const res of this.sseClients) {
+      try {
+        res.end();
+      } catch {
+        // Ignore close error
+      }
+    }
+    this.sseClients.clear();
     for (const client of this.wss.clients) {
       client.terminate();
     }

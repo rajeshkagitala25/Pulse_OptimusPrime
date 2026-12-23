@@ -1,6 +1,16 @@
 import crypto from 'node:crypto';
 import { and, count, desc, eq, lt, sql } from 'drizzle-orm';
-import { db, getPoolMetrics, isSqlConfigured } from './index.ts';
+import {
+  clearTransientSqlBackoff,
+  db,
+  formatSqlErrorSummary,
+  getPoolMetrics,
+  isSqlConfigured,
+  isSqlInTransientBackoff,
+  isSqlSocketAvailable,
+  isTransientSqlProxyError,
+  markTransientSqlBackoff,
+} from './index.ts';
 import {
   aiDecisions,
   appSettingsSnapshots,
@@ -28,7 +38,9 @@ import type {
 } from '../lib/astraqStateStore.ts';
 import type {
   ExecutionAuditRecord,
+  HistoricalLabeledSetupV2,
   MarketArchiveMeta,
+  MarketRegimeTag,
   RegimePerformanceDoc,
   TwoSpecialistBrainModelV2,
 } from '../lib/hybridBrainTypes.ts';
@@ -36,6 +48,8 @@ import type {
   DailyMarketArchive,
   RecordedOptionChainBar,
 } from '../lib/marketRecorder.ts';
+import { calculateIndianFnOCharges } from '../lib/quant.ts';
+import { computeRecencyWeight } from '../lib/historicalMlCorpus.ts';
 import { formatIsoToIstHHMMSS, getIstDateString, getIstTimeHHMMSS } from '../core/sessionClock.ts';
 
 export type PostgresTableName =
@@ -187,11 +201,24 @@ let lastSyncSummary: string | null = null;
 let defaultsEnsured = false;
 
 function markPgWrite(target: string, summary: string): void {
+  clearTransientSqlBackoff();
   const now = new Date();
   lastWriteAtIso = now.toISOString();
   lastWriteTimeIst = getIstTimeHHMMSS(now);
   lastWriteTarget = target;
   lastSyncSummary = summary;
+}
+
+function canRunBackgroundPgWrite(): boolean {
+  return isSqlConfigured() && isSqlSocketAvailable() && !isSqlInTransientBackoff();
+}
+
+function handleBackgroundPgError(opName: string, error: unknown): void {
+  if (isTransientSqlProxyError(error)) {
+    markTransientSqlBackoff(opName, error);
+    return;
+  }
+  console.warn(`[CloudSQL] ${opName} failed: ${formatSqlErrorSummary(error)}`);
 }
 
 function finiteOr(val: unknown, fallback = 0): number {
@@ -226,7 +253,7 @@ function hashSample(sample: LiveMicroSampleRecord): string {
 export async function ensureDefaultRecordsPg(
   fallbackBaseChampion?: TwoSpecialistBrainModelV2
 ): Promise<void> {
-  if (!isSqlConfigured()) return;
+  if (!canRunBackgroundPgWrite()) return;
   try {
     const now = new Date();
     // 1. Ensure system_default user_preferences row exists
@@ -286,7 +313,7 @@ export async function ensureDefaultRecordsPg(
 
     defaultsEnsured = true;
   } catch (error) {
-    console.error('[CloudSQL] ensureDefaultRecordsPg failed:', error);
+    handleBackgroundPgError('ensureDefaultRecordsPg', error);
   }
 }
 
@@ -438,7 +465,7 @@ export async function upsertOrRotateSsoSessionPg(args: {
     markPgWrite('sso_sessions', `Issued new active SSO session for user #${args.userId}`);
     return { reused: false, sessionId: inserted[0]?.id ?? 0 };
   } catch (error) {
-    console.error('[CloudSQL] upsertOrRotateSsoSessionPg failed:', error);
+    handleBackgroundPgError('upsertOrRotateSsoSessionPg', error);
     return { reused: false, sessionId: 0 };
   }
 }
@@ -456,7 +483,7 @@ export async function upsertOrRotateBrokerTokenSessionPg(args: {
   expiresAtIso: string;
   rotationReason?: string;
 }): Promise<{ reused: boolean; id: number }> {
-  if (!isSqlConfigured() || !args.tokenRaw) return { reused: true, id: 0 };
+  if (!canRunBackgroundPgWrite() || !args.tokenRaw) return { reused: true, id: 0 };
   try {
     const now = new Date();
     const provider = (args.provider || 'UPSTOX_V3').slice(0, 32);
@@ -515,7 +542,7 @@ export async function upsertOrRotateBrokerTokenSessionPg(args: {
     markPgWrite('broker_token_sessions', `Rotated active ${provider} token (${args.tokenMasked})`);
     return { reused: false, id: inserted[0]?.id ?? 0 };
   } catch (error) {
-    console.error('[CloudSQL] upsertOrRotateBrokerTokenSessionPg failed:', error);
+    handleBackgroundPgError('upsertOrRotateBrokerTokenSessionPg', error);
     return { reused: false, id: 0 };
   }
 }
@@ -524,7 +551,7 @@ export async function deactivateActiveBrokerTokenPg(
   reason: string,
   provider = 'UPSTOX_V3'
 ): Promise<void> {
-  if (!isSqlConfigured()) return;
+  if (!canRunBackgroundPgWrite()) return;
   try {
     const now = new Date();
     await db
@@ -537,7 +564,7 @@ export async function deactivateActiveBrokerTokenPg(
       .where(and(eq(brokerTokenSessions.provider, provider), eq(brokerTokenSessions.isActive, true)));
     markPgWrite('broker_token_sessions', `Deactivated ${provider} token (${reason})`);
   } catch (error) {
-    console.error('[CloudSQL] deactivateActiveBrokerTokenPg failed:', error);
+    handleBackgroundPgError('deactivateActiveBrokerTokenPg', error);
   }
 }
 
@@ -545,7 +572,7 @@ export async function deactivateActiveBrokerTokenPg(
  * 4. Structured Real-Stream AI Decisions (`ai_decisions`).
  */
 export async function logAiDecisionPg(input: AiDecisionLogInput): Promise<number | null> {
-  if (!isSqlConfigured() || !input.decisionId) return null;
+  if (!canRunBackgroundPgWrite() || !input.decisionId) return null;
   try {
     const now = new Date();
     const dateIst = (input.dateIst || getIstDateString(now)).slice(0, 16);
@@ -596,8 +623,33 @@ export async function logAiDecisionPg(input: AiDecisionLogInput): Promise<number
     markPgWrite('ai_decisions', `Logged AI decision ${input.symbol} (${input.approved ? 'APPROVED' : 'VETOED'})`);
     return rows[0]?.id ?? null;
   } catch (error) {
-    console.error('[CloudSQL] logAiDecisionPg failed:', error);
+    handleBackgroundPgError('logAiDecisionPg', error);
     return null;
+  }
+}
+
+/**
+ * Appends a non-blocking shadow-audit annotation (e.g. Gemini Decision 2)
+ * onto an existing `ai_decisions` row's `gemini_rationale` without altering
+ * `approved` or `gemini_verdict`.
+ */
+export async function appendAiDecisionRationalePg(
+  decisionId: string,
+  rationaleSuffix: string
+): Promise<boolean> {
+  if (!canRunBackgroundPgWrite() || !decisionId || !rationaleSuffix) return false;
+  try {
+    const cleanSuffix = rationaleSuffix.trim().slice(0, 420);
+    await db
+      .update(aiDecisions)
+      .set({
+        geminiRationale: sql`LEFT(COALESCE(${aiDecisions.geminiRationale}, '') || ' | ' || ${cleanSuffix}, 1000)`,
+      })
+      .where(eq(aiDecisions.decisionId, decisionId.slice(0, 128)));
+    return true;
+  } catch (error) {
+    handleBackgroundPgError('appendAiDecisionRationalePg', error);
+    return false;
   }
 }
 
@@ -623,7 +675,7 @@ export async function saveExecutionAuditsPg(
   audits: readonly ExecutionAuditRecord[],
   aiDecisionIdMap?: Map<string, number>
 ): Promise<number> {
-  if (!isSqlConfigured() || audits.length === 0) return 0;
+  if (!canRunBackgroundPgWrite() || audits.length === 0) return 0;
   try {
     const now = new Date();
     let upserted = 0;
@@ -720,14 +772,15 @@ export async function saveExecutionAuditsPg(
             notes: String(a.notes || '').slice(0, 1200),
             updatedAt: now,
           },
+          setWhere: eq(ordersAudit.status, 'OPEN'),
         });
       upserted += 1;
     }
     markPgWrite('orders_audit', `Persisted ${upserted} order audit record(s)`);
     return upserted;
   } catch (error) {
-    console.error('[CloudSQL] saveExecutionAuditsPg failed:', error);
-    throw new Error('Failed to persist order audit records.', { cause: error });
+    handleBackgroundPgError('saveExecutionAuditsPg', error);
+    return 0;
   }
 }
 
@@ -807,7 +860,7 @@ export async function loadExecutionAuditsPg(
  * 6. Immutable Append-Only Position SL/Target Adjustments (`position_adjustments`).
  */
 export async function logPositionAdjustmentPg(input: PositionAdjustmentInput): Promise<void> {
-  if (!isSqlConfigured() || !input.auditIdRef) return;
+  if (!canRunBackgroundPgWrite() || !input.auditIdRef) return;
   try {
     const parent = await db
       .select({ id: ordersAudit.id })
@@ -842,7 +895,7 @@ export async function logPositionAdjustmentPg(input: PositionAdjustmentInput): P
     });
     markPgWrite('position_adjustments', `Logged SL/Target adjustment #${sequenceNo} for ${input.auditIdRef}`);
   } catch (error) {
-    console.error('[CloudSQL] logPositionAdjustmentPg failed:', error);
+    handleBackgroundPgError('logPositionAdjustmentPg', error);
   }
 }
 
@@ -850,7 +903,7 @@ export async function logPositionAdjustmentPg(input: PositionAdjustmentInput): P
  * 7. Counterfactual Outcomes (`counterfactual_outcomes` — post-veto real-stream tracking).
  */
 export async function upsertCounterfactualOutcomePg(input: CounterfactualOutcomeInput): Promise<void> {
-  if (!isSqlConfigured() || !input.decisionIdRef) return;
+  if (!canRunBackgroundPgWrite() || !input.decisionIdRef) return;
   try {
     const parent = await db
       .select({ id: aiDecisions.id })
@@ -893,7 +946,7 @@ export async function upsertCounterfactualOutcomePg(input: CounterfactualOutcome
       });
     markPgWrite('counterfactual_outcomes', `Updated counterfactual ${input.decisionIdRef} (${input.verdict})`);
   } catch (error) {
-    console.error('[CloudSQL] upsertCounterfactualOutcomePg failed:', error);
+    handleBackgroundPgError('upsertCounterfactualOutcomePg', error);
   }
 }
 
@@ -903,7 +956,7 @@ export async function upsertCounterfactualOutcomePg(input: CounterfactualOutcome
 export async function saveDailyLedgerSnapshotPg(
   snapshot: PersistedDailyLedgerState
 ): Promise<void> {
-  if (!isSqlConfigured()) return;
+  if (!canRunBackgroundPgWrite()) return;
   try {
     const now = new Date();
     await db
@@ -932,7 +985,11 @@ export async function saveDailyLedgerSnapshotPg(
     }
     markPgWrite('daily_ledger_snapshots', `Saved daily ledger (${snapshot.dateIst}, ${snapshot.audits.length} orders)`);
   } catch (error) {
-    console.error('[CloudSQL] saveDailyLedgerSnapshotPg failed:', error);
+    if (isTransientSqlProxyError(error)) {
+      markTransientSqlBackoff('saveDailyLedgerSnapshotPg', error);
+      return;
+    }
+    console.warn(`[CloudSQL] saveDailyLedgerSnapshotPg failed: ${formatSqlErrorSummary(error)}`);
     throw new Error('Failed to persist daily execution ledger.', { cause: error });
   }
 }
@@ -1003,7 +1060,7 @@ export async function saveModelSnapshotPg(
   trainingDataSource: 'FROZEN_BASE_UNTIL_REAL_DATA' | 'REAL_STREAM_TRAINED' = 'FROZEN_BASE_UNTIL_REAL_DATA',
   realSampleCount = 0
 ): Promise<void> {
-  if (!isSqlConfigured()) return;
+  if (!canRunBackgroundPgWrite()) return;
   try {
     let promoted = false;
     await db.transaction(async (tx) => {
@@ -1023,17 +1080,28 @@ export async function saveModelSnapshotPg(
       }
 
       const now = new Date();
+      // Reuse the active row whenever modelId, version, and trainingDataSource match
+      // (so incremental Specialist B live-sample refreshes update in place rather than
+      // piling up duplicate v11 rows in model_registry). Retire & insert a new row ONLY
+      // when a new version is promoted or trainingDataSource transitions.
       const isSameActiveVersion =
-        active &&
+        Boolean(active) &&
         active.version === payload.champion.version &&
         active.modelId === payload.champion.modelId &&
-        (active.predictionFingerprint ?? null) === (payload.predictionFingerprint ?? null);
+        (active.trainingDataSource === trainingDataSource ||
+          (active.trainingDataSource === 'REAL_STREAM_TRAINED' &&
+            trainingDataSource === 'FROZEN_BASE_UNTIL_REAL_DATA'));
 
       if (isSameActiveVersion) {
         await tx
           .update(modelRegistry)
           .set({
+            championJson: payload.champion,
+            predictionFingerprint: payload.predictionFingerprint ?? active.predictionFingerprint,
             realSampleCount: Math.max(active.realSampleCount, Math.round(finiteOr(realSampleCount, 0))),
+            oosProfitFactor: finiteOr(payload.champion.guardrail?.oosProfitFactor, active.oosProfitFactor),
+            oosRocAuc: finiteOr(payload.champion.guardrail?.oosRocAuc, active.oosRocAuc),
+            oosBrierScore: finiteOr(payload.champion.guardrail?.oosBrierScore, active.oosBrierScore),
             lastAutoTrainIstDate: payload.lastAutoTrainIstDate ?? active.lastAutoTrainIstDate,
             lastMlTrainIso: payload.lastMlTrainIso ?? active.lastMlTrainIso,
             lastMlTrainOutcome: payload.lastMlTrainOutcome ?? active.lastMlTrainOutcome,
@@ -1043,13 +1111,18 @@ export async function saveModelSnapshotPg(
         return;
       }
 
+      const deactivateReason =
+        active && active.version === payload.champion.version
+          ? `RETRAINED_${trainingDataSource}_V${payload.champion.version}`
+          : `SUPERSEDED_BY_V${payload.champion.version}`;
+
       // Retire all prior active versions before inserting the new active record
       await tx
         .update(modelRegistry)
         .set({
           isActive: false,
           retiredAt: now,
-          deactivationReason: `SUPERSEDED_BY_V${payload.champion.version}`,
+          deactivationReason: deactivateReason,
         })
         .where(eq(modelRegistry.isActive, true));
 
@@ -1080,7 +1153,11 @@ export async function saveModelSnapshotPg(
       markPgWrite('model_registry', `Promoted active AstraQ model v${payload.champion.version} (${trainingDataSource})`);
     }
   } catch (error) {
-    console.error('[CloudSQL] saveModelSnapshotPg failed:', error);
+    if (isTransientSqlProxyError(error)) {
+      markTransientSqlBackoff('saveModelSnapshotPg', error);
+      return;
+    }
+    console.warn(`[CloudSQL] saveModelSnapshotPg failed: ${formatSqlErrorSummary(error)}`);
     throw new Error('Failed to persist AstraQ ML model registry entry.', { cause: error });
   }
 }
@@ -1121,13 +1198,421 @@ export async function loadModelSnapshotPg(): Promise<PersistedAstraqModelState |
   }
 }
 
+const VALID_REGIME_SET = new Set<MarketRegimeTag>([
+  'OPENING_DRIVE',
+  'TRENDING_EXPANSION',
+  'MEAN_REVERSION',
+  'HIGH_VOL_SHOCK',
+  'LUNCH_CHOP',
+  'EXHAUSTION_REVERSAL',
+]);
+
+function normalizeMarketRegimeTag(raw: unknown): MarketRegimeTag {
+  const s = typeof raw === 'string' ? raw.toUpperCase() : '';
+  if (VALID_REGIME_SET.has(s as MarketRegimeTag)) {
+    return s as MarketRegimeTag;
+  }
+  return 'TRENDING_EXPANSION';
+}
+
+function lotSizeForSymbol(symbol: string): number {
+  const sym = symbol.toUpperCase();
+  if (sym === 'NIFTY') return 65;
+  if (sym === 'BANKNIFTY') return 30;
+  if (sym === 'SENSEX') return 20;
+  return 250;
+}
+
+function parseMinutesOfDayIst(timeIst: string): number {
+  const parts = String(timeIst || '10:00').split(':').map(Number);
+  const hh = Number.isFinite(parts[0]) ? parts[0] : 10;
+  const mm = Number.isFinite(parts[1]) ? parts[1] : 0;
+  return hh * 60 + mm;
+}
+
+export interface RealPgTrainingCorpusBundle {
+  corpus: HistoricalLabeledSetupV2[];
+  microSamples: LiveMicroSampleRecord[];
+  stats: {
+    aiDecisionForwardCount: number;
+    counterfactualCount: number;
+    liveSampleCount: number;
+    totalCorpusCount: number;
+    wins: number;
+    losses: number;
+    dateRange: string;
+  };
+}
+
+/**
+ * Loads 100% genuine real-stream labeled training setups directly from PostgreSQL:
+ *  1) Deduplicated 5-min `ai_decisions` rows paired with verified future real option LTP
+ *     (+10 to +35 min later on the exact same `option_instrument_key` and trading day).
+ *  2) Resolved `counterfactual_outcomes` joined with their real 35-dim `ai_decisions` vectors.
+ *  3) Existing `ml_live_samples` (real live trades & resolved shadow vetoes).
+ * Zero synthetic bars, zero PRNG random walks, zero fabricated premiums.
+ */
+export async function loadRealStreamTrainingCorpusPg(): Promise<RealPgTrainingCorpusBundle> {
+  const empty: RealPgTrainingCorpusBundle = {
+    corpus: [],
+    microSamples: [],
+    stats: {
+      aiDecisionForwardCount: 0,
+      counterfactualCount: 0,
+      liveSampleCount: 0,
+      totalCorpusCount: 0,
+      wins: 0,
+      losses: 0,
+      dateRange: 'none',
+    },
+  };
+  if (!isSqlConfigured() || isSqlInTransientBackoff() || !isSqlSocketAvailable()) {
+    return empty;
+  }
+
+  try {
+    const refDate = getIstDateString();
+    const corpus: HistoricalLabeledSetupV2[] = [];
+    const microMap = new Map<string, LiveMicroSampleRecord>();
+
+    // 1. Existing persisted ml_live_samples
+    const existingLive = await loadLiveSamplesPg(2000);
+    for (const s of existingLive) {
+      if (!Array.isArray(s.x35) || s.x35.length !== 35) continue;
+      microMap.set(hashSample(s), s);
+    }
+
+    // 2. Real forward-labeled 5-minute deduplicated stream setups from ai_decisions
+    const forwardRes = await db.execute(sql`
+      WITH ordered AS (
+        SELECT
+          id,
+          decision_id,
+          date_ist,
+          time_ist,
+          timestamp_iso::timestamptz AS ts,
+          symbol,
+          option_instrument_key,
+          direction,
+          market_regime,
+          gates_passed,
+          spot_price,
+          india_vix,
+          option_ltp,
+          feature_vector_json,
+          date_trunc('minute', timestamp_iso::timestamptz)
+            - (((extract(minute from timestamp_iso::timestamptz)::int % 5)) * interval '1 minute') AS bucket_5m
+        FROM ai_decisions
+        WHERE feature_vector_json IS NOT NULL
+          AND jsonb_typeof(feature_vector_json) = 'array'
+          AND jsonb_array_length(feature_vector_json) = 35
+          AND option_ltp > 0
+          AND option_instrument_key IS NOT NULL
+      ),
+      dedup AS (
+        SELECT DISTINCT ON (date_ist, symbol, option_instrument_key, bucket_5m)
+          id, decision_id, date_ist, time_ist, ts, symbol, option_instrument_key,
+          direction, market_regime, gates_passed, spot_price, india_vix, option_ltp, feature_vector_json
+        FROM ordered
+        ORDER BY date_ist, symbol, option_instrument_key, bucket_5m, ts ASC
+      )
+      SELECT
+        d.id,
+        d.decision_id,
+        d.date_ist,
+        d.time_ist,
+        EXTRACT(EPOCH FROM d.ts) * 1000.0 AS ts_ms,
+        d.symbol,
+        d.direction,
+        d.market_regime,
+        d.gates_passed,
+        d.spot_price,
+        d.india_vix,
+        d.option_ltp AS entry_ltp,
+        f.option_ltp AS exit_ltp,
+        EXTRACT(EPOCH FROM (f.ts - d.ts)) / 60.0 AS hold_mins,
+        d.feature_vector_json
+      FROM dedup d
+      INNER JOIN LATERAL (
+        SELECT option_ltp, ts
+        FROM ordered o
+        WHERE o.date_ist = d.date_ist
+          AND o.option_instrument_key = d.option_instrument_key
+          AND o.ts >= d.ts + interval '10 minutes'
+          AND o.ts <= d.ts + interval '35 minutes'
+        ORDER BY ABS(EXTRACT(EPOCH FROM (o.ts - (d.ts + interval '20 minutes')))) ASC
+        LIMIT 1
+      ) f ON true
+      ORDER BY d.ts ASC
+      LIMIT 4000
+    `);
+
+    const seenDecisionIds = new Set<string>();
+    let aiDecisionForwardCount = 0;
+
+    const forwardRows = (forwardRes.rows ?? []) as Array<Record<string, unknown>>;
+    for (const row of forwardRows) {
+      const fvRaw = row.feature_vector_json;
+      if (!Array.isArray(fvRaw) || fvRaw.length !== 35) continue;
+      const x35 = fvRaw.map((v) => finiteOr(v, 0));
+      const entryLtp = finiteOr(row.entry_ltp, 0);
+      const exitLtp = finiteOr(row.exit_ltp, 0);
+      if (entryLtp <= 0 || exitLtp <= 0) continue;
+
+      const decisionId = String(row.decision_id ?? `PG-DEC-${row.id}`);
+      seenDecisionIds.add(decisionId);
+      const dateIst = String(row.date_ist ?? refDate);
+      const timeIst = String(row.time_ist ?? '10:00:00');
+      const symbol = String(row.symbol ?? 'NIFTY');
+      const qty = lotSizeForSymbol(symbol);
+      const charges = calculateIndianFnOCharges(entryLtp, exitLtp, qty).totalCharges;
+      const grossInr = Number(((exitLtp - entryLtp) * qty).toFixed(2));
+      const netInr = Number((grossInr - charges).toFixed(2));
+      const grossPct = Number((((exitLtp - entryLtp) / entryLtp) * 100).toFixed(2));
+      const netPct = Number(((netInr / Math.max(1, entryLtp * qty)) * 100).toFixed(2));
+      const label: 0 | 1 = exitLtp > entryLtp ? 1 : 0;
+
+      corpus.push({
+        id: `PG-FWD-${row.id}`,
+        dateIst,
+        year: dateIst.slice(0, 4),
+        timestampMs: Math.round(finiteOr(row.ts_ms, Date.now())),
+        minutesOfDayIst: parseMinutesOfDayIst(timeIst),
+        direction: String(row.direction) === 'BUY_PUT' ? 'BUY_PUT' : 'BUY_CALL',
+        spotPrice: finiteOr(row.spot_price, 0),
+        indiaVix: finiteOr(row.india_vix, 14),
+        dte: Math.max(0, Number(((x35[32] ?? 0) * 5).toFixed(2))),
+        isExpiryDay: (x35[33] ?? 0) >= 0.5,
+        marketRegime: normalizeMarketRegimeTag(row.market_regime),
+        waveLegNumber: Math.max(1, Math.round((x35[18] ?? 0) * 3 + 1)),
+        gatesPassed: Math.max(0, Math.min(5, Math.round(finiteOr(row.gates_passed, 3)))),
+        featureVector35: x35,
+        recencyWeight: computeRecencyWeight(dateIst, refDate),
+        label,
+        grossPnlPct: grossPct,
+        netPnlPct: netPct,
+        entryPremium: entryLtp,
+        exitPremium: exitLtp,
+        chargesInr: Number(charges.toFixed(2)),
+        netPnlInr: netInr,
+        holdMinutes: Math.max(10, Math.round(finiteOr(row.hold_mins, 20))),
+        source: 'SHADOW_VETO',
+      });
+      aiDecisionForwardCount += 1;
+
+      // Feed decisive real forward outcomes (>=1.5% move) into Specialist B microstructure samples
+      if (Math.abs(grossPct) >= 1.5) {
+        const microRec: LiveMicroSampleRecord = {
+          x35,
+          y: label,
+          kind: 'SHADOW_VETO',
+        };
+        microMap.set(hashSample(microRec), microRec);
+      }
+    }
+
+    // 3. Resolved real counterfactual_outcomes joined with ai_decisions
+    const cfRes = await db.execute(sql`
+      SELECT
+        c.id,
+        c.decision_id_ref,
+        c.date_ist,
+        c.symbol,
+        c.veto_entry_price,
+        COALESCE(c.price_after_30m, c.price_after_15m, c.price_after_5m) AS exit_ltp,
+        c.simulated_net_pnl_inr,
+        c.verdict,
+        d.time_ist,
+        EXTRACT(EPOCH FROM d.timestamp_iso::timestamptz) * 1000.0 AS ts_ms,
+        d.direction,
+        d.market_regime,
+        d.gates_passed,
+        d.spot_price,
+        d.india_vix,
+        d.feature_vector_json
+      FROM counterfactual_outcomes c
+      INNER JOIN ai_decisions d
+        ON (d.id = c.ai_decision_id OR d.decision_id = c.decision_id_ref)
+      WHERE c.verdict IN ('MISSED_WINNER', 'AVOIDED_LOSS', 'FLAT')
+        AND d.feature_vector_json IS NOT NULL
+        AND jsonb_typeof(d.feature_vector_json) = 'array'
+        AND jsonb_array_length(d.feature_vector_json) = 35
+      ORDER BY d.timestamp_iso ASC
+      LIMIT 1000
+    `);
+
+    let counterfactualCount = 0;
+    const cfRows = (cfRes.rows ?? []) as Array<Record<string, unknown>>;
+    for (const row of cfRows) {
+      const fvRaw = row.feature_vector_json;
+      if (!Array.isArray(fvRaw) || fvRaw.length !== 35) continue;
+      const x35 = fvRaw.map((v) => finiteOr(v, 0));
+      const entryLtp = finiteOr(row.veto_entry_price, 0);
+      const exitLtp = finiteOr(row.exit_ltp, 0);
+      if (entryLtp <= 0 || exitLtp <= 0) continue;
+
+      const decRef = String(row.decision_id_ref ?? `CF-${row.id}`);
+      const label: 0 | 1 =
+        String(row.verdict) === 'MISSED_WINNER' || exitLtp > entryLtp ? 1 : 0;
+
+      const microRec: LiveMicroSampleRecord = {
+        x35,
+        y: label,
+        kind: 'SHADOW_VETO',
+      };
+      microMap.set(hashSample(microRec), microRec);
+
+      if (!seenDecisionIds.has(decRef)) {
+        const dateIst = String(row.date_ist ?? refDate);
+        const timeIst = String(row.time_ist ?? '10:00:00');
+        const symbol = String(row.symbol ?? 'NIFTY');
+        const qty = lotSizeForSymbol(symbol);
+        const charges = calculateIndianFnOCharges(entryLtp, exitLtp, qty).totalCharges;
+        const grossInr = Number(((exitLtp - entryLtp) * qty).toFixed(2));
+        const netInr = Number((grossInr - charges).toFixed(2));
+        const grossPct = Number((((exitLtp - entryLtp) / entryLtp) * 100).toFixed(2));
+        const netPct = Number(((netInr / Math.max(1, entryLtp * qty)) * 100).toFixed(2));
+
+        corpus.push({
+          id: `PG-CF-${row.id}`,
+          dateIst,
+          year: dateIst.slice(0, 4),
+          timestampMs: Math.round(finiteOr(row.ts_ms, Date.now())),
+          minutesOfDayIst: parseMinutesOfDayIst(timeIst),
+          direction: String(row.direction) === 'BUY_PUT' ? 'BUY_PUT' : 'BUY_CALL',
+          spotPrice: finiteOr(row.spot_price, 0),
+          indiaVix: finiteOr(row.india_vix, 14),
+          dte: Math.max(0, Number(((x35[32] ?? 0) * 5).toFixed(2))),
+          isExpiryDay: (x35[33] ?? 0) >= 0.5,
+          marketRegime: normalizeMarketRegimeTag(row.market_regime),
+          waveLegNumber: Math.max(1, Math.round((x35[18] ?? 0) * 3 + 1)),
+          gatesPassed: Math.max(0, Math.min(5, Math.round(finiteOr(row.gates_passed, 3)))),
+          featureVector35: x35,
+          recencyWeight: computeRecencyWeight(dateIst, refDate),
+          label,
+          grossPnlPct: grossPct,
+          netPnlPct: netPct,
+          entryPremium: entryLtp,
+          exitPremium: exitLtp,
+          chargesInr: Number(charges.toFixed(2)),
+          netPnlInr: netInr,
+          holdMinutes: 30,
+          source: 'SHADOW_VETO',
+        });
+        counterfactualCount += 1;
+      }
+    }
+
+    corpus.sort((a, b) => a.timestampMs - b.timestampMs);
+    const microSamples = Array.from(microMap.values());
+    const wins = corpus.filter((c) => c.label === 1).length;
+    const losses = corpus.length - wins;
+    const dateRange =
+      corpus.length > 0
+        ? `${corpus[0].dateIst} → ${corpus[corpus.length - 1].dateIst}`
+        : 'none';
+
+    return {
+      corpus,
+      microSamples,
+      stats: {
+        aiDecisionForwardCount,
+        counterfactualCount,
+        liveSampleCount: existingLive.length,
+        totalCorpusCount: corpus.length,
+        wins,
+        losses,
+        dateRange,
+      },
+    };
+  } catch (error) {
+    if (isTransientSqlProxyError(error)) {
+      markTransientSqlBackoff('loadRealStreamTrainingCorpusPg', error);
+      return empty;
+    }
+    console.warn(`[CloudSQL] loadRealStreamTrainingCorpusPg failed: ${formatSqlErrorSummary(error)}`);
+    return empty;
+  }
+}
+
+/**
+ * Aggregates real verified post-veto `counterfactual_outcomes` from PostgreSQL
+ * into a live Shadow Veto scorecard (zero placeholder zeros).
+ */
+export async function loadShadowVetoSummaryPg(dateIst?: string): Promise<{
+  correctVetoes: number;
+  missedWinners: number;
+  stalledVetoes: number;
+  netInrSaved: number;
+  vetoAccuracyPct: number;
+  pendingCount: number;
+} | null> {
+  if (!isSqlConfigured() || isSqlInTransientBackoff() || !isSqlSocketAvailable()) {
+    return null;
+  }
+  try {
+    const res = dateIst
+      ? await db.execute(sql`
+          SELECT
+            COUNT(*) FILTER (WHERE verdict = 'AVOIDED_LOSS')::int AS avoided,
+            COUNT(*) FILTER (WHERE verdict = 'MISSED_WINNER')::int AS missed,
+            COUNT(*) FILTER (WHERE verdict = 'FLAT')::int AS flat,
+            COUNT(*) FILTER (WHERE verdict = 'PENDING')::int AS pending,
+            COALESCE(SUM(CASE
+              WHEN verdict = 'AVOIDED_LOSS' THEN ABS(simulated_net_pnl_inr)
+              WHEN verdict = 'MISSED_WINNER' THEN -ABS(simulated_net_pnl_inr)
+              ELSE 0
+            END), 0)::double precision AS net_saved
+          FROM counterfactual_outcomes
+          WHERE date_ist = ${dateIst}
+        `)
+      : await db.execute(sql`
+          SELECT
+            COUNT(*) FILTER (WHERE verdict = 'AVOIDED_LOSS')::int AS avoided,
+            COUNT(*) FILTER (WHERE verdict = 'MISSED_WINNER')::int AS missed,
+            COUNT(*) FILTER (WHERE verdict = 'FLAT')::int AS flat,
+            COUNT(*) FILTER (WHERE verdict = 'PENDING')::int AS pending,
+            COALESCE(SUM(CASE
+              WHEN verdict = 'AVOIDED_LOSS' THEN ABS(simulated_net_pnl_inr)
+              WHEN verdict = 'MISSED_WINNER' THEN -ABS(simulated_net_pnl_inr)
+              ELSE 0
+            END), 0)::double precision AS net_saved
+          FROM counterfactual_outcomes
+        `);
+    const row = ((res.rows ?? [])[0] ?? {}) as Record<string, unknown>;
+    const correctVetoes = Number(row.avoided ?? 0);
+    const missedWinners = Number(row.missed ?? 0);
+    const stalledVetoes = Number(row.flat ?? 0);
+    const pendingCount = Number(row.pending ?? 0);
+    const netInrSaved = Number(Number(row.net_saved ?? 0).toFixed(2));
+    const decisive = correctVetoes + missedWinners;
+    const vetoAccuracyPct =
+      decisive > 0 ? Number(((correctVetoes / decisive) * 100).toFixed(1)) : 0;
+    return {
+      correctVetoes,
+      missedWinners,
+      stalledVetoes,
+      netInrSaved,
+      vetoAccuracyPct,
+      pendingCount,
+    };
+  } catch (error) {
+    if (isTransientSqlProxyError(error)) {
+      markTransientSqlBackoff('loadShadowVetoSummaryPg', error);
+      return null;
+    }
+    console.warn(`[CloudSQL] loadShadowVetoSummaryPg failed: ${formatSqlErrorSummary(error)}`);
+    return null;
+  }
+}
+
 /**
  * 10. Normalized Real-Stream 5-Minute Market Bars (`market_bars_5m`).
  */
 export async function saveMarketArchivesPg(
   archives: readonly DailyMarketArchive[]
 ): Promise<number> {
-  if (!isSqlConfigured() || archives.length === 0) return 0;
+  if (!canRunBackgroundPgWrite() || archives.length === 0) return 0;
   try {
     let savedBars = 0;
     for (const arch of archives.slice(-15)) {
@@ -1179,7 +1664,11 @@ export async function saveMarketArchivesPg(
     }
     return savedBars;
   } catch (error) {
-    console.error('[CloudSQL] saveMarketArchivesPg failed:', error);
+    if (isTransientSqlProxyError(error)) {
+      markTransientSqlBackoff('saveMarketArchivesPg', error);
+      return 0;
+    }
+    console.warn(`[CloudSQL] saveMarketArchivesPg failed: ${formatSqlErrorSummary(error)}`);
     throw new Error('Failed to persist 5-minute market bars.', { cause: error });
   }
 }
@@ -1309,7 +1798,7 @@ export async function logUserUsageEventPg(args: {
   deviceHint?: string;
   metadata?: Record<string, unknown> | null;
 }): Promise<void> {
-  if (!isSqlConfigured()) return;
+  if (!canRunBackgroundPgWrite()) return;
   try {
     const now = new Date();
     await db.insert(userUsageEvents).values({
@@ -1325,7 +1814,7 @@ export async function logUserUsageEventPg(args: {
     });
     markPgWrite('user_usage_events', `Logged usage event (${args.eventType})`);
   } catch (error) {
-    console.error('[CloudSQL] logUserUsageEventPg failed:', error);
+    handleBackgroundPgError('logUserUsageEventPg', error);
   }
 }
 
@@ -1335,7 +1824,7 @@ export async function logUserUsageEventPg(args: {
 export async function saveLiveSamplesPg(
   samples: readonly LiveMicroSampleRecord[]
 ): Promise<number> {
-  if (!isSqlConfigured() || samples.length === 0) return 0;
+  if (!canRunBackgroundPgWrite() || samples.length === 0) return 0;
   try {
     const recent = samples.slice(-500);
     const rows = recent.map((s) => ({
@@ -1355,7 +1844,11 @@ export async function saveLiveSamplesPg(
     markPgWrite('ml_live_samples', `Synced ${rows.length} real Specialist B sample(s)`);
     return rows.length;
   } catch (error) {
-    console.error('[CloudSQL] saveLiveSamplesPg failed:', error);
+    if (isTransientSqlProxyError(error)) {
+      markTransientSqlBackoff('saveLiveSamplesPg', error);
+      return 0;
+    }
+    console.warn(`[CloudSQL] saveLiveSamplesPg failed: ${formatSqlErrorSummary(error)}`);
     throw new Error('Failed to persist live microstructure samples.', { cause: error });
   }
 }
@@ -1386,7 +1879,7 @@ export async function loadLiveSamplesPg(limitCount = 2000): Promise<LiveMicroSam
 export async function saveDecisionEventsPg(
   events: readonly PersistedDecisionEventRecord[]
 ): Promise<number> {
-  if (!isSqlConfigured() || events.length === 0) return 0;
+  if (!canRunBackgroundPgWrite() || events.length === 0) return 0;
   try {
     const recent = events.slice(0, 50);
     for (const ev of recent) {
@@ -1416,7 +1909,11 @@ export async function saveDecisionEventsPg(
     markPgWrite('decision_events', `Persisted ${recent.length} decision event(s)`);
     return recent.length;
   } catch (error) {
-    console.error('[CloudSQL] saveDecisionEventsPg failed:', error);
+    if (isTransientSqlProxyError(error)) {
+      markTransientSqlBackoff('saveDecisionEventsPg', error);
+      return 0;
+    }
+    console.warn(`[CloudSQL] saveDecisionEventsPg failed: ${formatSqlErrorSummary(error)}`);
     throw new Error('Failed to persist decision events.', { cause: error });
   }
 }
@@ -1459,7 +1956,7 @@ export async function loadDecisionEventsPg(
  * 14. Rolling Regime Performance Stats (`regime_performance_stats`).
  */
 export async function saveRegimeStatsPg(docs: readonly RegimePerformanceDoc[]): Promise<number> {
-  if (!isSqlConfigured() || docs.length === 0) return 0;
+  if (!canRunBackgroundPgWrite() || docs.length === 0) return 0;
   try {
     const now = new Date();
     for (const d of docs) {
@@ -1493,7 +1990,11 @@ export async function saveRegimeStatsPg(docs: readonly RegimePerformanceDoc[]): 
     markPgWrite('regime_performance_stats', `Updated ${docs.length} regime performance stat(s)`);
     return docs.length;
   } catch (error) {
-    console.error('[CloudSQL] saveRegimeStatsPg failed:', error);
+    if (isTransientSqlProxyError(error)) {
+      markTransientSqlBackoff('saveRegimeStatsPg', error);
+      return 0;
+    }
+    console.warn(`[CloudSQL] saveRegimeStatsPg failed: ${formatSqlErrorSummary(error)}`);
     throw new Error('Failed to persist regime performance stats.', { cause: error });
   }
 }
@@ -1505,7 +2006,7 @@ export async function saveReadinessStatePg(
   overallCompletionPct: number,
   payload: Record<string, unknown>
 ): Promise<void> {
-  if (!isSqlConfigured()) return;
+  if (!canRunBackgroundPgWrite()) return;
   try {
     const now = new Date();
     await db
@@ -1526,7 +2027,11 @@ export async function saveReadinessStatePg(
       });
     markPgWrite('readiness_tracker_state', `Persisted Go-Live readiness (${overallCompletionPct.toFixed(1)}%)`);
   } catch (error) {
-    console.error('[CloudSQL] saveReadinessStatePg failed:', error);
+    if (isTransientSqlProxyError(error)) {
+      markTransientSqlBackoff('saveReadinessStatePg', error);
+      return;
+    }
+    console.warn(`[CloudSQL] saveReadinessStatePg failed: ${formatSqlErrorSummary(error)}`);
     throw new Error('Failed to persist readiness tracker state.', { cause: error });
   }
 }
@@ -1543,7 +2048,7 @@ export async function loadReadinessStatePg(): Promise<Record<string, unknown> | 
     if (!row || !row.payloadJson || typeof row.payloadJson !== 'object') return null;
     return row.payloadJson as Record<string, unknown>;
   } catch (error) {
-    console.error('[CloudSQL] loadReadinessStatePg failed:', error);
+    console.warn(`[CloudSQL] loadReadinessStatePg failed: ${formatSqlErrorSummary(error)}`);
     throw new Error('Failed to load readiness tracker state.', { cause: error });
   }
 }
@@ -1556,7 +2061,7 @@ export async function saveSettingsSnapshotPg(
   payload: Record<string, unknown>,
   updatedByUserId?: number
 ): Promise<void> {
-  if (!isSqlConfigured()) return;
+  if (!canRunBackgroundPgWrite()) return;
   try {
     const now = new Date();
     await db
@@ -1577,7 +2082,11 @@ export async function saveSettingsSnapshotPg(
       });
     markPgWrite('app_settings_snapshots', `Persisted config snapshot (${configKey})`);
   } catch (error) {
-    console.error('[CloudSQL] saveSettingsSnapshotPg failed:', error);
+    if (isTransientSqlProxyError(error)) {
+      markTransientSqlBackoff('saveSettingsSnapshotPg', error);
+      return;
+    }
+    console.warn(`[CloudSQL] saveSettingsSnapshotPg failed: ${formatSqlErrorSummary(error)}`);
     throw new Error('Failed to persist settings snapshot.', { cause: error });
   }
 }
@@ -1946,6 +2455,7 @@ export async function getPostgresConnectivityAndUtilityReport(): Promise<Postgre
       Math.min(100, (totalDatabaseBytes / DEVELOPER_EDITION_STORAGE_QUOTA_BYTES) * 100).toFixed(4)
     );
 
+    clearTransientSqlBackoff();
     return {
       configured: true,
       connected: true,
@@ -1970,7 +2480,7 @@ export async function getPostgresConnectivityAndUtilityReport(): Promise<Postgre
       errorMessage: null,
     };
   } catch (error) {
-    console.error('[CloudSQL] Connectivity check failed:', error);
+    handleBackgroundPgError('Connectivity check', error);
     return {
       configured: true,
       connected: false,

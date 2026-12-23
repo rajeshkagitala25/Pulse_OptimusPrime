@@ -4,10 +4,6 @@ import {
   MasterStrategyRegistry,
   WorkerRegistry,
 } from './core/registries.ts';
-import {
-  BlackScholesCalibratedChainSource,
-  CalibratedFallbackSpotSource,
-} from './datasources/calibratedFallbackSource.ts';
 import { NseFiiDiiMacroSource, NsePublicOptionChainSource } from './datasources/nsePublicSource.ts';
 import { UpstoxOptionChainSource } from './datasources/upstoxOptionChainSource.ts';
 import { YahooFinanceSpotSource } from './datasources/yahooFinanceSource.ts';
@@ -18,20 +14,17 @@ import { DEFAULT_MARKETS } from './workers/markets.ts';
 
 /**
  * Wires up the default PulseOptimus Master-Worker Trading Agent with:
- * - Multi-source priority data pipeline (Yahoo Finance, Upstox v2, NSE Public, Black-Scholes Calibrated Fallback)
+ * - Multi-source real-only data pipeline (Yahoo Finance, Upstox v2, NSE Public — zero synthetic fallbacks)
  * - NiftyPulse V2 5-Gate evaluation pipeline
  * - 3 default Worker Agents: NIFTY 50, BANK NIFTY, BSE SENSEX
  * - 3 pluggable Master Decision Strategies
  */
 export function createPulseOptimusEngine(): MasterTradingAgent {
   const dataSources = new DataSourceRegistry();
-  dataSources.spotAndBars
-    .register(new YahooFinanceSpotSource())
-    .register(new CalibratedFallbackSpotSource());
+  dataSources.spotAndBars.register(new YahooFinanceSpotSource());
   dataSources.optionChains
     .register(new UpstoxOptionChainSource())
-    .register(new NsePublicOptionChainSource())
-    .register(new BlackScholesCalibratedChainSource());
+    .register(new NsePublicOptionChainSource());
   dataSources.macroFlows.register(new NseFiiDiiMacroSource());
 
   const gates = new GateRegistry();

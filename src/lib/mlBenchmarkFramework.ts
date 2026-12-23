@@ -208,7 +208,60 @@ export function runRollingWalkForwardBenchmark(args: {
   const sorted = [...args.corpus].sort((a, b) => a.timestampMs - b.timestampMs);
 
   if (sorted.length < 120) {
-    throw new Error(`Insufficient corpus samples for walk-forward validation (${sorted.length})`);
+    const emptyAgg = {
+      approvals: 0,
+      winRatePct: 0,
+      grossProfitFactor: 0,
+      netProfitFactor: 0,
+      rocAuc: 0,
+      brierScore: 0,
+      netExpectancyInr: 0,
+      totalGrossPnlInr: 0,
+      totalChargesInr: 0,
+      totalNetPnlInr: 0,
+    };
+    return {
+      runId: `WF-AWAIT-${Date.now().toString(36).toUpperCase()}`,
+      ranAt: new Date().toISOString(),
+      corpusSamples: sorted.length,
+      foldsCount: 0,
+      folds: [],
+      aggregateGbdt: emptyAgg,
+      aggregateLinearV9: emptyAgg,
+      deltaVsLinearV9: {
+        netProfitFactorDelta: 0,
+        rocAucDelta: 0,
+        brierImprovement: 0,
+        netPnlDeltaInr: 0,
+      },
+      monteCarlo: {
+        simulations: 0,
+        medianMaxDrawdownInr: 0,
+        p95MaxDrawdownInr: 0,
+        p99MaxDrawdownInr: 0,
+        p95MaxDrawdownPct: 0,
+        ruinProbabilityPct: 0,
+        equityCurveSamples: [],
+      },
+      regimeBreakdown: ALL_REGIMES.map((regime) => ({
+        regime,
+        totalSetups: 0,
+        gbdtApprovals: 0,
+        winRatePct: 0,
+        netProfitFactor: 0,
+        netExpectancyInr: 0,
+        totalNetPnlInr: 0,
+        avgSlippagePct: 0,
+        slWickOutRatePct: 0,
+      })),
+      promotionGate: {
+        passed: false,
+        verdict: 'HOLD_CHAMPION_ROLLBACK',
+        reasons: [
+          `Awaiting real PostgreSQL stream samples (${sorted.length}/120 required for rolling walk-forward) — zero synthetic corpus.`,
+        ],
+      },
+    };
   }
 
   const firstDate = sorted[0].dateIst;
@@ -236,132 +289,160 @@ export function runRollingWalkForwardBenchmark(args: {
     regimeAcc.set(r, { total: 0, approvals: 0, wins: 0, netPnls: [] });
   }
 
-  let foldIdx = 1;
-  let trainStart = firstDate;
+  // Build rolling slices: prefer 24m train -> 3m test when multi-year history exists,
+  // otherwise use 5 strictly chronological expanding OOS folds on real stream data.
+  const foldWindows: Array<{
+    trainSlice: HistoricalLabeledSetupV2[];
+    testSlice: HistoricalLabeledSetupV2[];
+  }> = [];
 
-  while (true) {
+  let trainStart = firstDate;
+  while (foldWindows.length < 20) {
     const trainEnd = addMonths(trainStart, 24);
     const testEnd = addMonths(trainEnd, 3);
     if (trainEnd >= lastDate) break;
-
     const trainSlice = sorted.filter((s) => s.dateIst >= trainStart && s.dateIst < trainEnd);
     const testSlice = sorted.filter((s) => s.dateIst >= trainEnd && s.dateIst < testEnd);
-
     if (trainSlice.length >= 120 && testSlice.length >= 25) {
-      // Split trainSlice 85/15 for Platt calibration without leaking testSlice
-      const calCut = Math.floor(trainSlice.length * 0.85);
-      const fitSlice = trainSlice.slice(0, calCut);
-      const calSlice = trainSlice.slice(calCut);
+      foldWindows.push({ trainSlice, testSlice });
+    }
+    trainStart = addMonths(trainStart, 3);
+  }
 
-      // Train Specialist A Shallow GBDT (lighter tree count per fold keeps runtime snappy while preserving depth-3 interaction fidelity)
-      const gbdt = trainShallowGbdt(
-        fitSlice.map((s) => ({ x35: s.featureVector35, y: s.label, weight: s.recencyWeight })),
-        {
-          numTrees: Math.min(45, args.gbdtParams?.numTrees ?? 28),
-          maxDepth: args.gbdtParams?.maxDepth ?? 3,
-          learningRate: args.gbdtParams?.learningRate ?? 0.08,
-          l2Lambda: args.gbdtParams?.l2Lambda ?? 2.0,
-          minChildWeight: Math.max(8, Math.round((args.gbdtParams?.minChildWeight ?? 25) * 0.72)),
-          quantileBins: args.gbdtParams?.quantileBins ?? 10,
-        },
-        foldIdx
-      );
+  if (foldWindows.length === 0 && sorted.length >= 120) {
+    const numExpandingFolds = 5;
+    const initialTrainFrac = 0.5;
+    const stepFrac = (1 - initialTrainFrac) / numExpandingFolds;
+    for (let k = 0; k < numExpandingFolds; k += 1) {
+      const trainEndIdx = Math.floor(sorted.length * (initialTrainFrac + k * stepFrac));
+      const testEndIdx =
+        k === numExpandingFolds - 1
+          ? sorted.length
+          : Math.floor(sorted.length * (initialTrainFrac + (k + 1) * stepFrac));
+      const trainSlice = sorted.slice(0, trainEndIdx);
+      const testSlice = sorted.slice(trainEndIdx, testEndIdx);
+      if (trainSlice.length >= 50 && testSlice.length >= 10) {
+        foldWindows.push({ trainSlice, testSlice });
+      }
+    }
+  }
 
-      const platt = fitPlattCalibration(
-        calSlice.map((s) => predictGbdt(gbdt, s.featureVector35).logOdds),
-        calSlice.map((s) => s.label)
-      );
+  let foldIdx = 1;
+  for (const { trainSlice, testSlice } of foldWindows) {
+    // Split trainSlice 85/15 for Platt calibration without leaking testSlice
+    const calCut = Math.max(20, Math.floor(trainSlice.length * 0.85));
+    const fitSlice = trainSlice.slice(0, calCut);
+    const calSlice = trainSlice.slice(calCut);
 
-      // Train Champion ML v9 Linear Regression baseline (25 features, equal weights)
-      const linearV9 = trainLinearBaselineV9(
-        trainSlice.map((s) => ({ x35: s.featureVector35, y: s.label })),
-        9
-      );
+    const foldMinChildWeight = args.gbdtParams?.minChildWeight
+      ? Math.max(3, Math.round(args.gbdtParams.minChildWeight * 0.72))
+      : Math.min(18, Math.max(3, Math.round(fitSlice.length * 0.04)));
 
-      const foldGbdtScored: Array<{ prob: number; label: 0 | 1 }> = [];
-      const foldLinearScored: Array<{ prob: number; label: 0 | 1 }> = [];
-      const foldGbdtNetPnls: number[] = [];
-      const foldLinearNetPnls: number[] = [];
-      let foldGbdtWins = 0;
-      let foldLinearWins = 0;
+    // Train Specialist A Shallow GBDT
+    const gbdt = trainShallowGbdt(
+      fitSlice.map((s) => ({ x35: s.featureVector35, y: s.label, weight: s.recencyWeight })),
+      {
+        numTrees: Math.min(45, args.gbdtParams?.numTrees ?? 28),
+        maxDepth: args.gbdtParams?.maxDepth ?? 3,
+        learningRate: args.gbdtParams?.learningRate ?? 0.08,
+        l2Lambda: args.gbdtParams?.l2Lambda ?? 2.0,
+        minChildWeight: foldMinChildWeight,
+        quantileBins: args.gbdtParams?.quantileBins ?? 10,
+      },
+      foldIdx
+    );
 
-      for (const s of testSlice) {
-        const regBucket = regimeAcc.get(s.marketRegime);
-        if (regBucket) regBucket.total += 1;
+    const platt = fitPlattCalibration(
+      calSlice.map((s) => predictGbdt(gbdt, s.featureVector35).logOdds),
+      calSlice.map((s) => s.label)
+    );
 
-        const rawA = predictGbdt(gbdt, s.featureVector35);
-        const pGbdt = sigmoid(platt.a * rawA.logOdds + platt.b);
-        const pLin = predictLinearBaselineV9(linearV9, s.featureVector35);
+    // Train Champion ML v9 Linear Regression baseline (25 features, equal weights)
+    const linearV9 = trainLinearBaselineV9(
+      trainSlice.map((s) => ({ x35: s.featureVector35, y: s.label })),
+      9
+    );
 
-        foldGbdtScored.push({ prob: pGbdt, label: s.label });
-        foldLinearScored.push({ prob: pLin, label: s.label });
-        allGbdtScored.push({ prob: pGbdt, label: s.label });
-        allLinearScored.push({ prob: pLin, label: s.label });
+    const foldGbdtScored: Array<{ prob: number; label: 0 | 1 }> = [];
+    const foldLinearScored: Array<{ prob: number; label: 0 | 1 }> = [];
+    const foldGbdtNetPnls: number[] = [];
+    const foldLinearNetPnls: number[] = [];
+    let foldGbdtWins = 0;
+    let foldLinearWins = 0;
 
-        const grossInr = s.netPnlInr + s.chargesInr;
+    for (const s of testSlice) {
+      const regBucket = regimeAcc.get(s.marketRegime);
+      if (regBucket) regBucket.total += 1;
 
-        if (pGbdt >= thresholdProb) {
-          foldGbdtNetPnls.push(s.netPnlInr);
-          gbdtApprovedNetPnls.push(s.netPnlInr);
-          gbdtApprovedGrossPnls.push(grossInr);
-          gbdtApprovedCharges += s.chargesInr;
-          if (s.label === 1) {
-            foldGbdtWins += 1;
-            gbdtApprovedWins += 1;
-          }
-          if (regBucket) {
-            regBucket.approvals += 1;
-            if (s.label === 1) regBucket.wins += 1;
-            regBucket.netPnls.push(s.netPnlInr);
-          }
+      const rawA = predictGbdt(gbdt, s.featureVector35);
+      const pGbdt = sigmoid(platt.a * rawA.logOdds + platt.b);
+      const pLin = predictLinearBaselineV9(linearV9, s.featureVector35);
+
+      foldGbdtScored.push({ prob: pGbdt, label: s.label });
+      foldLinearScored.push({ prob: pLin, label: s.label });
+      allGbdtScored.push({ prob: pGbdt, label: s.label });
+      allLinearScored.push({ prob: pLin, label: s.label });
+
+      const grossInr = s.netPnlInr + s.chargesInr;
+
+      if (pGbdt >= thresholdProb) {
+        foldGbdtNetPnls.push(s.netPnlInr);
+        gbdtApprovedNetPnls.push(s.netPnlInr);
+        gbdtApprovedGrossPnls.push(grossInr);
+        gbdtApprovedCharges += s.chargesInr;
+        if (s.label === 1) {
+          foldGbdtWins += 1;
+          gbdtApprovedWins += 1;
         }
-
-        if (pLin >= thresholdProb) {
-          foldLinearNetPnls.push(s.netPnlInr);
-          linearApprovedNetPnls.push(s.netPnlInr);
-          linearApprovedGrossPnls.push(grossInr);
-          linearApprovedCharges += s.chargesInr;
-          if (s.label === 1) {
-            foldLinearWins += 1;
-            linearApprovedWins += 1;
-          }
+        if (regBucket) {
+          regBucket.approvals += 1;
+          if (s.label === 1) regBucket.wins += 1;
+          regBucket.netPnls.push(s.netPnlInr);
         }
       }
 
-      const foldGbdtSum = foldGbdtNetPnls.reduce((a, b) => a + b, 0);
-      const foldLinSum = foldLinearNetPnls.reduce((a, b) => a + b, 0);
-
-      folds.push({
-        foldIndex: foldIdx,
-        trainStartDate: trainSlice[0].dateIst,
-        trainEndDate: trainSlice[trainSlice.length - 1].dateIst,
-        testStartDate: testSlice[0].dateIst,
-        testEndDate: testSlice[testSlice.length - 1].dateIst,
-        trainSamples: trainSlice.length,
-        testSamples: testSlice.length,
-        gbdtApprovals: foldGbdtNetPnls.length,
-        gbdtWinRatePct:
-          foldGbdtNetPnls.length > 0 ? round2((foldGbdtWins / foldGbdtNetPnls.length) * 100) : 0,
-        gbdtNetProfitFactor: computeProfitFactor(foldGbdtNetPnls),
-        gbdtRocAuc: computeRocAuc(foldGbdtScored),
-        gbdtBrier: computeBrierScore(foldGbdtScored),
-        gbdtNetExpectancyInr:
-          foldGbdtNetPnls.length > 0 ? round2(foldGbdtSum / foldGbdtNetPnls.length) : 0,
-        linearV9Approvals: foldLinearNetPnls.length,
-        linearV9WinRatePct:
-          foldLinearNetPnls.length > 0 ? round2((foldLinearWins / foldLinearNetPnls.length) * 100) : 0,
-        linearV9NetProfitFactor: computeProfitFactor(foldLinearNetPnls),
-        linearV9RocAuc: computeRocAuc(foldLinearScored),
-        linearV9Brier: computeBrierScore(foldLinearScored),
-        linearV9NetExpectancyInr:
-          foldLinearNetPnls.length > 0 ? round2(foldLinSum / foldLinearNetPnls.length) : 0,
-      });
-
-      foldIdx += 1;
+      if (pLin >= thresholdProb) {
+        foldLinearNetPnls.push(s.netPnlInr);
+        linearApprovedNetPnls.push(s.netPnlInr);
+        linearApprovedGrossPnls.push(grossInr);
+        linearApprovedCharges += s.chargesInr;
+        if (s.label === 1) {
+          foldLinearWins += 1;
+          linearApprovedWins += 1;
+        }
+      }
     }
 
-    trainStart = addMonths(trainStart, 3);
-    if (foldIdx > 20) break;
+    const foldGbdtSum = foldGbdtNetPnls.reduce((a, b) => a + b, 0);
+    const foldLinSum = foldLinearNetPnls.reduce((a, b) => a + b, 0);
+
+    folds.push({
+      foldIndex: foldIdx,
+      trainStartDate: trainSlice[0].dateIst,
+      trainEndDate: trainSlice[trainSlice.length - 1].dateIst,
+      testStartDate: testSlice[0].dateIst,
+      testEndDate: testSlice[testSlice.length - 1].dateIst,
+      trainSamples: trainSlice.length,
+      testSamples: testSlice.length,
+      gbdtApprovals: foldGbdtNetPnls.length,
+      gbdtWinRatePct:
+        foldGbdtNetPnls.length > 0 ? round2((foldGbdtWins / foldGbdtNetPnls.length) * 100) : 0,
+      gbdtNetProfitFactor: computeProfitFactor(foldGbdtNetPnls),
+      gbdtRocAuc: computeRocAuc(foldGbdtScored),
+      gbdtBrier: computeBrierScore(foldGbdtScored),
+      gbdtNetExpectancyInr:
+        foldGbdtNetPnls.length > 0 ? round2(foldGbdtSum / foldGbdtNetPnls.length) : 0,
+      linearV9Approvals: foldLinearNetPnls.length,
+      linearV9WinRatePct:
+        foldLinearNetPnls.length > 0 ? round2((foldLinearWins / foldLinearNetPnls.length) * 100) : 0,
+      linearV9NetProfitFactor: computeProfitFactor(foldLinearNetPnls),
+      linearV9RocAuc: computeRocAuc(foldLinearScored),
+      linearV9Brier: computeBrierScore(foldLinearScored),
+      linearV9NetExpectancyInr:
+        foldLinearNetPnls.length > 0 ? round2(foldLinSum / foldLinearNetPnls.length) : 0,
+    });
+
+    foldIdx += 1;
   }
 
   const gbdtTotalNet = round2(gbdtApprovedNetPnls.reduce((a, b) => a + b, 0));
